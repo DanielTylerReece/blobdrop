@@ -1,5 +1,7 @@
 //! Blobdrop core: everything that is not GTK.
 
+pub mod arm;
+pub mod auth;
 pub mod blocks;
 pub mod config;
 pub mod model;
