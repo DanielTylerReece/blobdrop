@@ -319,6 +319,14 @@ impl Arm {
         Ok(())
     }
 
+    pub async fn delete_container(&self, account_id: &str, name: &str) -> Result<(), ArmError> {
+        let url = format!(
+            "{BASE}{account_id}/blobServices/default/containers/{name}?api-version={STORAGE_API}"
+        );
+        self.call(Method::DELETE, &url, None).await?;
+        Ok(())
+    }
+
     pub async fn allow_public_access(&self, account_id: &str) -> Result<(), ArmError> {
         let url = format!("{BASE}{account_id}?api-version={STORAGE_API}");
         self.call(
