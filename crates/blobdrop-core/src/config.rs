@@ -137,7 +137,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sub").join("config.toml");
         let cfg = Config {
-            storage_account: Some("stdropfiles01".into()),
+            storage_account: Some("exampleaccount".into()),
             default_tier: Tier::Cool,
             block_size_mib: 64,
             parallel_blocks: 12,
