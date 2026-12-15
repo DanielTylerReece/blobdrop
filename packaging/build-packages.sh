@@ -46,7 +46,7 @@ ids="$(id -u):$(id -g)"
 run() {
     local image=$1 script=$2
     $engine run --rm --network host \
-        -e BLOBDROP_CLIENT_ID -e VERSION="$version" -e RUST_VERSION="$rust" -e OWNER="$ids" \
+        -e BLOBDROP_CLIENT_ID="${BLOBDROP_CLIENT_ID:-}" -e VERSION="$version" -e RUST_VERSION="$rust" -e OWNER="$ids" \
         -v "$out:/out" "$image" \
         bash -c "set -e; mkdir -p /build; tar -xzf /out/$tarball -C /build; cd /build/blobdrop-$version; bash $script"
 }

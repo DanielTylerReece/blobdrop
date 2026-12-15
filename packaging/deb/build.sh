@@ -17,6 +17,10 @@ chmod +x /tmp/rustup-init
 . "$HOME/.cargo/env"
 
 cargo build --release --locked -p blobdrop
+if [ -n "${BLOBDROP_CLIENT_ID:-}" ] && ! grep -q -F "$BLOBDROP_CLIENT_ID" target/release/blobdrop; then
+    echo "error: BLOBDROP_CLIENT_ID is set but the binary does not contain it" >&2
+    exit 1
+fi
 
 app=io.github.danieltylerreece.Blobdrop
 stage=/out/stage
