@@ -275,6 +275,14 @@ fn show_toast(win: &Win, t: adw::Toast) {
     win.ui.toasts.add_toast(t);
 }
 
+/// Empties the paste row and resets its "changed since apply" state, which
+/// `set_text` alone leaves set (the apply button would stay visible).
+fn clear_paste_row(row: &adw::EntryRow) {
+    row.set_show_apply_button(false);
+    row.set_text("");
+    row.set_show_apply_button(true);
+}
+
 /// libadwaita's spinner when the installed libadwaita has it (1.6 and
 /// later), else GTK's. Built by type name so the binary still loads against
 /// libadwaita 1.5 (Ubuntu 24.04).
@@ -603,7 +611,7 @@ fn build(app: &adw::Application) -> Ui {
 
     let wait_spin = new_spinner();
     wait_spin.set_size_request(32, 32);
-    let wait_text = gtk::Label::new(Some("Complete the sign-in in your browser."));
+    let wait_text = gtk::Label::new(Some("Continue in your browser to sign in."));
     wait_text.add_css_class("heading");
     wait_text.set_wrap(true);
     wait_text.set_wrap_mode(gtk::pango::WrapMode::WordChar);
@@ -626,9 +634,16 @@ fn build(app: &adw::Application) -> Ui {
     wait_buttons.append(&copy);
     wait_buttons.append(&cancel);
     let paste_row = adw::EntryRow::builder()
-        .title("Browser on another computer? Paste the address it ended on")
+        .title("Address the browser ended on")
         .show_apply_button(true)
         .build();
+    let paste_hint = gtk::Label::new(Some(
+        "For a browser on another computer: after signing in there, paste the address it shows.",
+    ));
+    paste_hint.add_css_class("dim-label");
+    paste_hint.add_css_class("caption");
+    paste_hint.set_wrap(true);
+    paste_hint.set_justify(gtk::Justification::Center);
     let paste_list = gtk::ListBox::new();
     paste_list.add_css_class("boxed-list");
     paste_list.set_selection_mode(gtk::SelectionMode::None);
@@ -638,6 +653,7 @@ fn build(app: &adw::Application) -> Ui {
     wait_box.append(&wait_text);
     wait_box.append(&wait_buttons);
     wait_box.append(&paste_list);
+    wait_box.append(&paste_hint);
 
     let setup_stack = gtk::Stack::new();
     setup_stack.add_named(&start_box, Some("start"));
@@ -647,7 +663,7 @@ fn build(app: &adw::Application) -> Ui {
     let status = adw::StatusPage::builder()
         .icon_name("folder-remote-symbolic")
         .title("Connect to Azure")
-        .description("Sign in with your Microsoft account. Your browser opens for sign-in.")
+        .description("Sign in with your Microsoft account in your web browser.")
         .child(&setup_stack)
         .build();
     let setup = adw::ToolbarView::new();
@@ -1110,8 +1126,20 @@ fn connect(win: &Win) {
         });
         row.connect_changed(|row| row.remove_css_class("error"));
     }
+    // Emptied by hand: back to the pristine row (no apply button). Runs after
+    // libadwaita's own handler, which marks the row as changed.
+    win.ui.paste_row.connect_changed(|row| {
+        if row.text().is_empty() {
+            row.set_show_apply_button(false);
+            row.set_show_apply_button(true);
+        }
+    });
     let w = Rc::downgrade(win);
     win.ui.paste_row.connect_apply(move |row| {
+        if row.text().trim().is_empty() {
+            clear_paste_row(row);
+            return;
+        }
         let Some(win) = upgrade(&w) else { return };
         let pending = win
             .st
@@ -1122,7 +1150,7 @@ fn connect(win: &Win) {
         let Some((state, tx)) = pending else { return };
         match auth::parse_redirect(&row.text(), &state) {
             Ok(code) => {
-                row.set_text("");
+                clear_paste_row(row);
                 let _ = tx.try_send(code);
             }
             // The address was this sign-in's reply, and it says why sign-in failed.
@@ -1346,7 +1374,7 @@ fn start(win: &Win) {
 fn end_sign_in(win: &Win) {
     win.st.borrow_mut().signin = None;
     win.ui.signin.set_sensitive(true);
-    win.ui.paste_row.set_text("");
+    clear_paste_row(&win.ui.paste_row);
     win.ui.setup_stack.set_visible_child_name("start");
 }
 
@@ -1395,7 +1423,7 @@ fn sign_in(win: &Win) {
         )
     };
     win.ui.signin.set_sensitive(false);
-    win.ui.paste_row.set_text("");
+    clear_paste_row(&win.ui.paste_row);
     let generation = {
         let mut st = win.st.borrow_mut();
         st.signin_generation += 1;
