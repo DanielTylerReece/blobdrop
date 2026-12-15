@@ -25,6 +25,11 @@ struct Prefs {
 
 type P = Rc<Prefs>;
 
+thread_local! {
+    /// Keeps the open Preferences' state alive until its dialog closes.
+    static OPEN: RefCell<Vec<P>> = const { RefCell::new(Vec::new()) };
+}
+
 fn fill(row: &adw::ComboRow, placeholder: &str, items: &[String], select: Option<usize>) {
     let mut all = vec![placeholder];
     all.extend(items.iter().map(String::as_str));
@@ -293,6 +298,13 @@ pub fn open(win: &Win) {
         });
     }
 
+    OPEN.with(|o| o.borrow_mut().push(p.clone()));
+    let pw = Rc::downgrade(&p);
+    dialog.connect_closed(move |_| {
+        if let Some(p) = pw.upgrade() {
+            OPEN.with(|o| o.borrow_mut().retain(|x| !Rc::ptr_eq(x, &p)));
+        }
+    });
     dialog.present(Some(&win.ui.win));
     load_subscriptions(&p);
 }

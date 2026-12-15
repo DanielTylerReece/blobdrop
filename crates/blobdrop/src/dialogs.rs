@@ -25,7 +25,8 @@ fn tier_row(title: &str, subtitle: &str, selected: Tier) -> adw::ComboRow {
         .build()
 }
 
-pub fn upload(win: &Win, files: Vec<PathBuf>, default: Tier, copy: bool) {
+/// `files` carries sizes already read on a background thread.
+pub fn upload(win: &Win, files: Vec<(PathBuf, u64)>, default: Tier, copy: bool) {
     let n = files.len();
     let (account, container) = {
         let st = win.st.borrow();
@@ -53,8 +54,8 @@ pub fn upload(win: &Win, files: Vec<PathBuf>, default: Tier, copy: bool) {
     let mut total = 0u64;
     let rows: Vec<adw::ComboRow> = files
         .iter()
-        .map(|p| {
-            let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        .map(|(p, size)| {
+            let size = *size;
             total += size;
             let name = p
                 .file_name()
@@ -145,12 +146,12 @@ pub fn upload(win: &Win, files: Vec<PathBuf>, default: Tier, copy: bool) {
         let (Some(win), Some(dialog)) = (w.upgrade(), d.upgrade()) else {
             return;
         };
-        let items: Vec<(PathBuf, Tier)> = files
+        let items: Vec<(PathBuf, u64, Tier)> = files
             .iter()
             .zip(&weak_rows)
-            .map(|(p, r)| {
+            .map(|((p, size), r)| {
                 let i = r.upgrade().map(|r| r.selected()).unwrap_or(0) as usize;
-                (p.clone(), Tier::ALL[i.min(2)])
+                (p.clone(), *size, Tier::ALL[i.min(2)])
             })
             .collect();
         let copy = copy_w.upgrade().is_some_and(|c| c.is_active());

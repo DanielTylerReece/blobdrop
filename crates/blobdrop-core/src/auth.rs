@@ -132,6 +132,15 @@ pub fn claim(token: &str, name: &str) -> Option<String> {
     v.get(name)?.as_str().map(str::to_string)
 }
 
+pub const ADMIN_APPROVAL: &str = "Your organization requires an administrator to approve Blobdrop. Ask an admin to sign in once and approve it for everyone.";
+
+/// Entra's consent refusals (user consent not allowed, admin approval needed) as one plain message.
+pub fn consent_message(error: &str, description: &str) -> Option<&'static str> {
+    const CODES: [&str; 3] = ["AADSTS65001", "AADSTS90094", "AADSTS90095"];
+    (error == "consent_required" || CODES.iter().any(|c| description.contains(c)))
+        .then_some(ADMIN_APPROVAL)
+}
+
 /// Takes the redirect (full URL, or the path and query) and returns the code.
 pub fn parse_redirect(input: &str, state: &str) -> Result<String, AuthError> {
     let input = input.trim();
@@ -141,6 +150,9 @@ pub fn parse_redirect(input: &str, state: &str) -> Result<String, AuthError> {
     let q: HashMap<String, String> = url.query_pairs().into_owned().collect();
     if let Some(err) = q.get("error") {
         let desc = q.get("error_description").cloned().unwrap_or_default();
+        if let Some(m) = consent_message(err, &desc) {
+            return Err(AuthError::Denied(m.to_string()));
+        }
         return Err(AuthError::Denied(
             format!("{err} {desc}").trim().to_string(),
         ));
@@ -307,7 +319,14 @@ impl Auth {
             ("code_verifier", verifier),
             ("scope", &scope),
         ];
-        let (token, _) = self.request(&form, ARM_SCOPE).await?;
+        let (token, _) = match self.request(&form, ARM_SCOPE).await {
+            Err(AuthError::Token { error, description })
+                if consent_message(&error, &description).is_some() =>
+            {
+                return Err(AuthError::Denied(ADMIN_APPROVAL.to_string()));
+            }
+            r => r?,
+        };
         if let Some(tid) = claim(&token, "tid") {
             *self.tenant.write().expect("tenant lock") = tid;
         }
@@ -431,6 +450,33 @@ mod tests {
         assert_eq!(q["redirect_uri"], "http://localhost:5000");
         assert!(q["scope"].contains("offline_access"));
         assert!(q["scope"].contains(STORAGE_SCOPE) && q["scope"].contains(ARM_SCOPE));
+    }
+
+    #[test]
+    fn consent_refusals_become_one_plain_message() {
+        assert_eq!(
+            consent_message(
+                "invalid_grant",
+                "AADSTS65001: The user or administrator has not consented"
+            ),
+            Some(ADMIN_APPROVAL)
+        );
+        assert_eq!(
+            consent_message("access_denied", "AADSTS90094: Admin consent is required"),
+            Some(ADMIN_APPROVAL)
+        );
+        assert_eq!(
+            consent_message("consent_required", ""),
+            Some(ADMIN_APPROVAL)
+        );
+        assert_eq!(
+            consent_message("invalid_grant", "AADSTS700082: expired"),
+            None
+        );
+        assert!(matches!(
+            parse_redirect("/?error=consent_required&error_description=x&state=s", "s"),
+            Err(AuthError::Denied(m)) if m == ADMIN_APPROVAL
+        ));
     }
 
     #[test]

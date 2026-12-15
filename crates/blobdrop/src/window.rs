@@ -1,9 +1,14 @@
 //! Main window (design direction C): sidebar, file grid/list, action bar, transfers, drop target.
+//!
+//! Threading: everything here runs on the GTK thread and only touches widgets and state.
+//! Network, keyring and file work goes to the tokio runtime through `spawn`, and results
+//! come back here. State lives in `Rc<Inner>`; every closure holds a `Weak` to it, and the
+//! window keeps the one strong reference (`OPEN`) until it is destroyed.
 
 use crate::{dialogs, prefs, spawn};
 use adw::prelude::*;
 use blobdrop_core::arm::{Arm, Container, PublicAccess};
-use blobdrop_core::auth::{self, App as AzApp, Auth, Store};
+use blobdrop_core::auth::{self, App as AzApp, Auth, AuthError, Store};
 use blobdrop_core::blocks::MIB;
 use blobdrop_core::config::Config;
 use blobdrop_core::model::Tier;
@@ -25,14 +30,19 @@ pub const BUILTIN_CLIENT_ID: Option<&str> = option_env!("BLOBDROP_CLIENT_ID");
 /// One upload at a time, so memory stays at block size × parallel blocks.
 static UPLOAD_SLOT: Semaphore = Semaphore::const_new(1);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+thread_local! {
+    /// Keeps each window's state alive exactly as long as the window exists.
+    static OPEN: RefCell<Vec<Win>> = const { RefCell::new(Vec::new()) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum View {
     Files,
     Uploading,
     Failed,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Status {
     Running,
     Done,
@@ -43,6 +53,7 @@ enum Status {
 struct Transfer {
     id: u64,
     path: PathBuf,
+    size: u64,
     tier: Tier,
     blob: String,
     link: String,
@@ -54,6 +65,12 @@ struct Transfer {
     button: gtk::Button,
 }
 
+struct PendingSignIn {
+    url: String,
+    paste: async_channel::Sender<String>,
+    cancel: CancellationToken,
+}
+
 pub struct State {
     pub cfg: Config,
     pub auth: Option<Arc<Auth>>,
@@ -62,7 +79,6 @@ pub struct State {
     pub containers: Vec<Container>,
     current: Option<String>,
     files: Vec<BlobEntry>,
-    shown: Vec<String>,
     selected: Option<String>,
     view: View,
     transfers: Vec<Transfer>,
@@ -71,16 +87,19 @@ pub struct State {
     batch_left: usize,
     batch_copy: bool,
     quitting: bool,
+    signin: Option<PendingSignIn>,
 }
 
 pub struct Ui {
     pub win: adw::ApplicationWindow,
     toasts: adw::ToastOverlay,
     root: gtk::Stack,
+    setup_stack: gtk::Stack,
     tenant: adw::EntryRow,
     client: adw::EntryRow,
     custom: adw::ExpanderRow,
     signin: gtk::Button,
+    paste_row: adw::EntryRow,
     account_title: gtk::Label,
     account_sub: gtk::Label,
     nav: gtk::ListBox,
@@ -93,8 +112,11 @@ pub struct Ui {
     search: gtk::SearchEntry,
     grid_btn: gtk::ToggleButton,
     views: gtk::Stack,
-    flow: gtk::FlowBox,
-    list: gtk::ListBox,
+    store: gio::ListStore,
+    filtered: gtk::FilterListModel,
+    filter: gtk::CustomFilter,
+    query: Rc<RefCell<String>>,
+    selection: gtk::SingleSelection,
     transfers: gtk::ListBox,
     busy: adw::Spinner,
     banner: adw::Banner,
@@ -145,11 +167,9 @@ fn when_text(e: &BlobEntry) -> String {
         .unwrap_or_default()
 }
 
-fn icon_for(name: &str) -> gtk::Image {
+fn icon_for(name: &str) -> gio::Icon {
     let (ct, _) = gio::content_type_guess(Some(name), None);
-    let img = gtk::Image::from_gicon(&gio::content_type_get_icon(&ct));
-    img.set_pixel_size(48);
-    img
+    gio::content_type_get_icon(&ct)
 }
 
 fn dim(text: &str) -> gtk::Label {
@@ -159,14 +179,18 @@ fn dim(text: &str) -> gtk::Label {
     l
 }
 
+fn entry_of(obj: &glib::Object) -> Option<BlobEntry> {
+    obj.downcast_ref::<glib::BoxedAnyObject>()
+        .map(|b| b.borrow::<BlobEntry>().clone())
+}
+
 pub fn toast(win: &Win, text: &str) {
     eprintln!("blobdrop: {text}");
     win.ui.toasts.add_toast(adw::Toast::new(text));
 }
 
-thread_local! {
-    /// Keeps each window's state alive exactly as long as the window exists.
-    static OPEN: RefCell<Vec<Win>> = const { RefCell::new(Vec::new()) };
+pub fn save_cfg(win: &Win) {
+    crate::save_config(win.st.borrow().cfg.clone());
 }
 
 /// Opens a URL in the default browser: the GTK launcher, then GIO, then the clipboard.
@@ -185,15 +209,12 @@ pub fn open_uri(win: &Win, url: &str) {
     });
 }
 
-pub fn save_cfg(win: &Win) {
-    let cfg = win.st.borrow().cfg.clone();
-    if let Err(e) = cfg.save(&Config::default_path()) {
-        toast(win, &e.to_string());
-    }
-}
-
 pub fn open(app: &adw::Application) {
-    let cfg = Config::load(&Config::default_path()).unwrap_or_default();
+    let cfg = Config::load(&Config::default_path());
+    let (cfg, cfg_error) = match cfg {
+        Ok(c) => (c, None),
+        Err(e) => (Config::default(), Some(e.to_string())),
+    };
     let win = Rc::new(Inner {
         ui: build(app),
         st: RefCell::new(State {
@@ -204,7 +225,6 @@ pub fn open(app: &adw::Application) {
             containers: Vec::new(),
             current: None,
             files: Vec::new(),
-            shown: Vec::new(),
             selected: None,
             view: View::Files,
             transfers: Vec::new(),
@@ -213,18 +233,161 @@ pub fn open(app: &adw::Application) {
             batch_left: 0,
             batch_copy: false,
             quitting: false,
+            signin: None,
         }),
     });
     OPEN.with(|o| o.borrow_mut().push(win.clone()));
     let w = Rc::downgrade(&win);
     win.ui.win.connect_destroy(move |_| {
-        if let Some(win) = upgrade(&w) {
-            OPEN.with(|o| o.borrow_mut().retain(|x| !Rc::ptr_eq(x, &win)));
+        let Some(win) = upgrade(&w) else { return };
+        for t in &win.st.borrow().transfers {
+            t.token.cancel();
         }
+        if let Some(s) = &win.st.borrow().signin {
+            s.cancel.cancel();
+        }
+        OPEN.with(|o| o.borrow_mut().retain(|x| !Rc::ptr_eq(x, &win)));
     });
     connect(&win);
+    let w = Rc::downgrade(&win);
+    let errors = crate::config_errors();
+    glib::spawn_future_local(async move {
+        while let Ok(e) = errors.recv().await {
+            match upgrade(&w) {
+                Some(win) => toast(&win, &format!("Couldn't save settings: {e}")),
+                None => return,
+            }
+        }
+    });
     win.ui.win.present();
+    if let Some(e) = cfg_error {
+        toast(&win, &format!("Settings file ignored: {e}"));
+    }
     start(&win);
+}
+
+fn grid_factory() -> gtk::SignalListItemFactory {
+    let f = gtk::SignalListItemFactory::new();
+    f.connect_setup(|_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let tile = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        tile.set_margin_top(10);
+        tile.set_margin_bottom(10);
+        tile.set_margin_start(6);
+        tile.set_margin_end(6);
+        tile.set_width_request(150);
+        let icon = gtk::Image::new();
+        icon.set_pixel_size(48);
+        let name = gtk::Label::new(None);
+        name.set_wrap(true);
+        name.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        name.set_lines(2);
+        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        name.set_justify(gtk::Justification::Center);
+        name.set_max_width_chars(18);
+        let meta = dim("");
+        tile.append(&icon);
+        tile.append(&name);
+        tile.append(&meta);
+        item.set_child(Some(&tile));
+    });
+    f.connect_bind(|_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let (Some(tile), Some(e)) = (item.child(), item.item().as_ref().and_then(entry_of)) else {
+            return;
+        };
+        let icon = tile.first_child().and_downcast::<gtk::Image>();
+        let name = icon
+            .as_ref()
+            .and_then(|i| i.next_sibling())
+            .and_downcast::<gtk::Label>();
+        let meta = name
+            .as_ref()
+            .and_then(|n| n.next_sibling())
+            .and_downcast::<gtk::Label>();
+        let n = display_name(&e.name);
+        if let Some(i) = icon {
+            i.set_from_gicon(&icon_for(n));
+        }
+        if let Some(l) = name {
+            l.set_text(n);
+        }
+        if let Some(m) = meta {
+            m.set_text(&format!(
+                "{} · {}",
+                glib::format_size(e.size),
+                tier_text(e.tier)
+            ));
+        }
+        tile.set_tooltip_text(Some(&e.name));
+    });
+    f
+}
+
+fn list_factory() -> gtk::SignalListItemFactory {
+    let f = gtk::SignalListItemFactory::new();
+    f.connect_setup(|_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        row.set_margin_top(8);
+        row.set_margin_bottom(8);
+        row.set_margin_start(12);
+        row.set_margin_end(12);
+        let icon = gtk::Image::new();
+        icon.set_pixel_size(32);
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let name = gtk::Label::new(None);
+        name.set_xalign(0.0);
+        name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        let meta = dim("");
+        meta.set_xalign(0.0);
+        text.append(&name);
+        text.append(&meta);
+        row.append(&icon);
+        row.append(&text);
+        item.set_child(Some(&row));
+    });
+    f.connect_bind(|_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let (Some(row), Some(e)) = (item.child(), item.item().as_ref().and_then(entry_of)) else {
+            return;
+        };
+        let icon = row.first_child().and_downcast::<gtk::Image>();
+        let text = icon.as_ref().and_then(|i| i.next_sibling());
+        let name = text
+            .as_ref()
+            .and_then(|t| t.first_child())
+            .and_downcast::<gtk::Label>();
+        let meta = name
+            .as_ref()
+            .and_then(|n| n.next_sibling())
+            .and_downcast::<gtk::Label>();
+        let n = display_name(&e.name);
+        if let Some(i) = icon {
+            i.set_from_gicon(&icon_for(n));
+        }
+        if let Some(l) = name {
+            l.set_text(n);
+        }
+        if let Some(m) = meta {
+            m.set_text(&format!(
+                "{} · {} · {}",
+                glib::format_size(e.size),
+                tier_text(e.tier),
+                when_text(&e)
+            ));
+        }
+        row.set_tooltip_text(Some(&e.name));
+    });
+    f
 }
 
 fn build(app: &adw::Application) -> Ui {
@@ -237,7 +400,17 @@ fn build(app: &adw::Application) -> Ui {
     let toasts = adw::ToastOverlay::new();
     let root = gtk::Stack::new();
 
-    // First run: app registration + sign in.
+    // Restoring a session.
+    let spinner = adw::Spinner::new();
+    spinner.set_size_request(48, 48);
+    spinner.set_halign(gtk::Align::Center);
+    spinner.set_valign(gtk::Align::Center);
+    let loading = adw::ToolbarView::new();
+    loading.add_top_bar(&adw::HeaderBar::new());
+    loading.set_content(Some(&spinner));
+    root.add_named(&loading, Some("loading"));
+
+    // First run: sign in, or the user's own app registration.
     let tenant = adw::EntryRow::builder().title("Tenant ID").build();
     let client = adw::EntryRow::builder().title("Client ID").build();
     let custom = adw::ExpanderRow::builder()
@@ -262,16 +435,55 @@ fn build(app: &adw::Application) -> Ui {
     signin.add_css_class("pill");
     signin.add_css_class("suggested-action");
     signin.set_halign(gtk::Align::Center);
-    let setup_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
-    setup_box.set_width_request(420);
-    setup_box.set_halign(gtk::Align::Center);
-    setup_box.append(&signin);
-    setup_box.append(&ids);
+    let start_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
+    start_box.append(&signin);
+    start_box.append(&ids);
+
+    let wait_spin = adw::Spinner::new();
+    wait_spin.set_size_request(32, 32);
+    let wait_text = gtk::Label::new(Some("Finish signing in in your browser."));
+    wait_text.add_css_class("heading");
+    let again = gtk::Button::builder()
+        .label("Open Browser Again")
+        .action_name("win.signin-open")
+        .build();
+    let copy = gtk::Button::builder()
+        .label("Copy Link")
+        .action_name("win.signin-copy")
+        .build();
+    let cancel = gtk::Button::builder()
+        .label("Cancel")
+        .action_name("win.signin-cancel")
+        .build();
+    let wait_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    wait_buttons.set_halign(gtk::Align::Center);
+    wait_buttons.append(&again);
+    wait_buttons.append(&copy);
+    wait_buttons.append(&cancel);
+    let paste_row = adw::EntryRow::builder()
+        .title("Browser on another computer? Paste the address it ended on")
+        .show_apply_button(true)
+        .build();
+    let paste_list = gtk::ListBox::new();
+    paste_list.add_css_class("boxed-list");
+    paste_list.set_selection_mode(gtk::SelectionMode::None);
+    paste_list.append(&paste_row);
+    let wait_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
+    wait_box.append(&wait_spin);
+    wait_box.append(&wait_text);
+    wait_box.append(&wait_buttons);
+    wait_box.append(&paste_list);
+
+    let setup_stack = gtk::Stack::new();
+    setup_stack.add_named(&start_box, Some("start"));
+    setup_stack.add_named(&wait_box, Some("waiting"));
+    setup_stack.set_width_request(460);
+    setup_stack.set_halign(gtk::Align::Center);
     let status = adw::StatusPage::builder()
         .icon_name("folder-remote-symbolic")
         .title("Connect to Azure")
         .description("Sign in with your Microsoft account. Your browser opens for sign-in.")
-        .child(&setup_box)
+        .child(&setup_stack)
         .build();
     let setup = adw::ToolbarView::new();
     setup.add_top_bar(&adw::HeaderBar::new());
@@ -282,8 +494,10 @@ fn build(app: &adw::Application) -> Ui {
     let account_title = gtk::Label::new(Some("Storage account"));
     account_title.set_xalign(0.0);
     account_title.add_css_class("heading");
+    account_title.set_ellipsize(gtk::pango::EllipsizeMode::End);
     let account_sub = dim("Not chosen");
     account_sub.set_xalign(0.0);
+    account_sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
     let acct_text = gtk::Box::new(gtk::Orientation::Vertical, 2);
     acct_text.append(&account_title);
     acct_text.append(&account_sub);
@@ -294,6 +508,7 @@ fn build(app: &adw::Application) -> Ui {
     acct_btn.set_margin_end(8);
     acct_btn.set_margin_bottom(8);
     acct_btn.set_action_name(Some("win.preferences"));
+    acct_btn.set_tooltip_text(Some("Preferences"));
 
     let nav = gtk::ListBox::new();
     nav.add_css_class("navigation-sidebar");
@@ -358,6 +573,7 @@ fn build(app: &adw::Application) -> Ui {
     let menu_btn = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
         .menu_model(&menu)
+        .tooltip_text("Main menu")
         .build();
     side_head.pack_end(&menu_btn);
     let side_tb = adw::ToolbarView::new();
@@ -367,6 +583,7 @@ fn build(app: &adw::Application) -> Ui {
     // Content.
     let title = gtk::Label::new(Some("All Files"));
     title.add_css_class("heading");
+    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
     let search = gtk::SearchEntry::builder()
         .placeholder_text("Search")
         .width_request(260)
@@ -399,25 +616,33 @@ fn build(app: &adw::Application) -> Ui {
     head.pack_end(&busy);
     head.pack_end(&toggles);
 
-    let flow = gtk::FlowBox::builder()
-        .selection_mode(gtk::SelectionMode::Single)
-        .homogeneous(true)
-        .min_children_per_line(2)
-        .max_children_per_line(8)
-        .row_spacing(12)
-        .column_spacing(12)
-        .valign(gtk::Align::Start)
+    let store = gio::ListStore::new::<glib::BoxedAnyObject>();
+    let query: Rc<RefCell<String>> = Rc::default();
+    let q = query.clone();
+    let filter = gtk::CustomFilter::new(move |obj| {
+        let q = q.borrow();
+        q.is_empty() || entry_of(obj).is_some_and(|e| e.name.to_lowercase().contains(q.as_str()))
+    });
+    let filtered = gtk::FilterListModel::new(Some(store.clone()), Some(filter.clone()));
+    let selection = gtk::SingleSelection::builder()
+        .model(&filtered)
+        .autoselect(false)
+        .can_unselect(true)
         .build();
-    flow.set_margin_top(18);
-    flow.set_margin_bottom(18);
-    flow.set_margin_start(18);
-    flow.set_margin_end(18);
-    let list = gtk::ListBox::new();
-    list.add_css_class("boxed-list");
-    list.set_margin_top(18);
-    list.set_margin_start(18);
-    list.set_margin_end(18);
-    list.set_valign(gtk::Align::Start);
+    let grid = gtk::GridView::builder()
+        .model(&selection)
+        .factory(&grid_factory())
+        .min_columns(2)
+        .max_columns(10)
+        .build();
+    grid.set_margin_top(12);
+    grid.set_margin_start(12);
+    grid.set_margin_end(12);
+    let listv = gtk::ListView::builder()
+        .model(&selection)
+        .factory(&list_factory())
+        .show_separators(true)
+        .build();
     let transfers = gtk::ListBox::new();
     transfers.add_css_class("boxed-list");
     transfers.set_selection_mode(gtk::SelectionMode::None);
@@ -432,8 +657,8 @@ fn build(app: &adw::Application) -> Ui {
         .build();
     let views = gtk::Stack::new();
     for (w, name) in [
-        (flow.upcast_ref::<gtk::Widget>(), "grid"),
-        (list.upcast_ref(), "list"),
+        (grid.upcast_ref::<gtk::Widget>(), "grid"),
+        (listv.upcast_ref(), "list"),
         (transfers.upcast_ref(), "transfers"),
         (empty.upcast_ref(), "empty"),
     ] {
@@ -515,10 +740,12 @@ fn build(app: &adw::Application) -> Ui {
         win,
         toasts,
         root,
+        setup_stack,
         tenant,
         client,
         custom,
         signin,
+        paste_row,
         account_title,
         account_sub,
         nav,
@@ -531,8 +758,11 @@ fn build(app: &adw::Application) -> Ui {
         search,
         grid_btn,
         views,
-        flow,
-        list,
+        store,
+        filtered,
+        filter,
+        query,
+        selection,
         transfers,
         busy,
         banner,
@@ -560,7 +790,11 @@ fn action(
 }
 
 fn connect(win: &Win) {
-    action(win, "preferences", None, |w, _| prefs::open(w));
+    action(win, "preferences", None, |w, _| {
+        if w.st.borrow().arm.is_some() {
+            prefs::open(w);
+        }
+    });
     action(win, "refresh", None, |w, _| load(w));
     action(win, "upload", None, |w, _| pick_files(w));
     action(win, "new-container", None, |w, _| dialogs::new_container(w));
@@ -575,6 +809,25 @@ fn connect(win: &Win) {
             set_tier_selected(w, t);
         }
     });
+    action(win, "signin-open", None, |w, _| {
+        let url = w.st.borrow().signin.as_ref().map(|s| s.url.clone());
+        if let Some(u) = url {
+            open_uri(w, &u);
+        }
+    });
+    action(win, "signin-copy", None, |w, _| {
+        let url = w.st.borrow().signin.as_ref().map(|s| s.url.clone());
+        if let Some(u) = url {
+            w.ui.win.clipboard().set_text(&u);
+            toast(w, "Sign-in link copied");
+        }
+    });
+    action(win, "signin-cancel", None, |w, _| {
+        let pending = w.st.borrow_mut().signin.take();
+        if let Some(s) = pending {
+            s.cancel.cancel();
+        }
+    });
 
     let w = Rc::downgrade(win);
     win.ui.signin.connect_clicked(move |_| {
@@ -583,16 +836,27 @@ fn connect(win: &Win) {
         }
     });
     let w = Rc::downgrade(win);
+    win.ui.paste_row.connect_apply(move |row| {
+        let Some(win) = upgrade(&w) else { return };
+        let text = row.text().to_string();
+        row.set_text("");
+        let tx = win.st.borrow().signin.as_ref().map(|s| s.paste.clone());
+        if let Some(tx) = tx {
+            let _ = tx.try_send(text);
+        }
+    });
+    let w = Rc::downgrade(win);
     win.ui.nav.connect_row_selected(move |_, row| {
         let (Some(win), Some(row)) = (upgrade(&w), row) else {
             return;
         };
-        win.st.borrow_mut().view = match row.index() {
+        let i = row.index();
+        win.st.borrow_mut().view = match i {
             1 => View::Uploading,
             2 => View::Failed,
             _ => View::Files,
         };
-        if row.index() == 0 {
+        if i == 0 {
             win.ui.containers.unselect_all();
         }
         render(&win);
@@ -606,22 +870,23 @@ fn connect(win: &Win) {
             .containers
             .get(row.index() as usize)
             .map(|c| c.name.clone());
-        if let Some(n) = name {
-            {
-                let mut st = win.st.borrow_mut();
-                st.current = Some(n);
-                st.view = View::Files;
-                st.selected = None;
-            }
-            win.ui.nav.unselect_all();
-            refresh_files(&win);
+        let Some(n) = name else { return };
+        {
+            let mut st = win.st.borrow_mut();
+            st.current = Some(n);
+            st.view = View::Files;
+            st.selected = None;
         }
+        win.ui.nav.unselect_all();
+        set_files(&win, Vec::new());
+        refresh_files(&win);
     });
     let w = Rc::downgrade(win);
-    win.ui.search.connect_search_changed(move |_| {
-        if let Some(win) = upgrade(&w) {
-            render(&win);
-        }
+    win.ui.search.connect_search_changed(move |s| {
+        let Some(win) = upgrade(&w) else { return };
+        *win.ui.query.borrow_mut() = s.text().to_lowercase();
+        win.ui.filter.changed(gtk::FilterChange::Different);
+        render(&win);
     });
     let w = Rc::downgrade(win);
     win.ui.grid_btn.connect_toggled(move |_| {
@@ -630,16 +895,10 @@ fn connect(win: &Win) {
         }
     });
     let w = Rc::downgrade(win);
-    win.ui.flow.connect_selected_children_changed(move |f| {
+    win.ui.selection.connect_selection_changed(move |s, _, _| {
         let Some(win) = upgrade(&w) else { return };
-        let i = f.selected_children().first().map(|c| c.index());
-        select(&win, i);
-    });
-    let w = Rc::downgrade(win);
-    win.ui.list.connect_row_selected(move |_, row| {
-        if let Some(win) = upgrade(&w) {
-            select(&win, row.map(|r| r.index()));
-        }
+        let entry = s.selected_item().as_ref().and_then(entry_of);
+        show_selection(&win, entry);
     });
 
     let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
@@ -695,14 +954,15 @@ fn start(win: &Win) {
             .client
             .set_text(cfg.client_id.as_deref().unwrap_or(""));
     }
-    win.ui.root.set_visible_child_name("setup");
     let client = cfg
         .client_id
         .clone()
         .or(BUILTIN_CLIENT_ID.map(str::to_string));
     let (Some(tenant), Some(client_id)) = (cfg.tenant_id, client) else {
+        win.ui.root.set_visible_child_name("setup");
         return;
     };
+    win.ui.root.set_visible_child_name("loading");
     let w = Rc::downgrade(win);
     spawn(
         async move {
@@ -714,9 +974,17 @@ fn start(win: &Win) {
             let Some(win) = upgrade(&w) else { return };
             if signed_in {
                 connected(&win, auth);
+            } else {
+                win.ui.root.set_visible_child_name("setup");
             }
         },
     );
+}
+
+fn end_sign_in(win: &Win) {
+    win.st.borrow_mut().signin = None;
+    win.ui.signin.set_sensitive(true);
+    win.ui.setup_stack.set_visible_child_name("start");
 }
 
 fn sign_in(win: &Win) {
@@ -735,9 +1003,11 @@ fn sign_in(win: &Win) {
             BUILTIN_CLIENT_ID.unwrap_or_default().to_string(),
         )
     };
-    win.st.borrow_mut().cfg.client_id = own.then(|| client_id.clone());
     win.ui.signin.set_sensitive(false);
-    let app = AzApp { tenant, client_id };
+    let app = AzApp {
+        tenant,
+        client_id: client_id.clone(),
+    };
     let w = Rc::downgrade(win);
     spawn(
         async move {
@@ -754,24 +1024,51 @@ fn sign_in(win: &Win) {
                 Ok(v) => v,
                 Err(e) => {
                     win.ui.signin.set_sensitive(true);
-                    return toast(&win, &e.to_string());
+                    return toast(&win, &format!("Couldn't start sign-in: {e}"));
                 }
             };
+            let (paste_tx, paste_rx) = async_channel::bounded::<String>(4);
+            let cancel = CancellationToken::new();
+            win.st.borrow_mut().signin = Some(PendingSignIn {
+                url: url.clone(),
+                paste: paste_tx,
+                cancel: cancel.clone(),
+            });
+            win.ui.setup_stack.set_visible_child_name("waiting");
             open_uri(&win, &url);
             let w = Rc::downgrade(&win);
             spawn(
                 async move {
                     let auth = Arc::new(Auth::new(app, Store::open().await).await);
-                    let code = auth::wait_for_redirect(&listener, &state).await?;
+                    let code = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(AuthError::Denied("cancelled".into())),
+                        r = auth::wait_for_redirect(&listener, &state) => r?,
+                        r = async {
+                            // A pasted address that does not parse is reported and waited past.
+                            loop {
+                                // Closed means the sign-in was cancelled: leave that branch to win.
+                                let Ok(text) = paste_rx.recv().await else { return std::future::pending::<Result<String, AuthError>>().await };
+                                match auth::parse_redirect(&text, &state) {
+                                    Ok(c) => return Ok(c),
+                                    Err(e) => eprintln!("blobdrop: pasted address rejected: {e}"),
+                                }
+                            }
+                        } => r?,
+                    };
                     auth.finish_sign_in(&code, &redirect, &p.verifier).await?;
-                    Ok::<_, auth::AuthError>(auth)
+                    Ok::<_, AuthError>(auth)
                 },
                 move |r| {
                     let Some(win) = upgrade(&w) else { return };
-                    win.ui.signin.set_sensitive(true);
+                    end_sign_in(&win);
                     match r {
                         Ok(auth) => {
-                            win.st.borrow_mut().cfg.tenant_id = Some(auth.tenant());
+                            {
+                                let mut st = win.st.borrow_mut();
+                                st.cfg.client_id = own.then_some(client_id);
+                                st.cfg.tenant_id = Some(auth.tenant());
+                            }
                             save_cfg(&win);
                             if !auth.remembers() {
                                 toast(&win, "No keyring found: sign-in will not be remembered");
@@ -781,6 +1078,7 @@ fn sign_in(win: &Win) {
                                 prefs::open(&win);
                             }
                         }
+                        Err(AuthError::Denied(m)) if m == "cancelled" => {}
                         Err(e) => toast(&win, &e.to_string()),
                     }
                 },
@@ -800,14 +1098,20 @@ fn connected(win: &Win, auth: Arc<Auth>) {
 }
 
 pub fn sign_out(win: &Win) {
-    let auth = win.st.borrow_mut().auth.take();
-    {
+    let auth = {
         let mut st = win.st.borrow_mut();
+        for t in &st.transfers {
+            t.token.cancel();
+        }
         st.arm = None;
         st.storage = None;
         st.containers.clear();
-        st.files.clear();
-    }
+        st.current = None;
+        st.selected = None;
+        st.auth.take()
+    };
+    set_files(win, Vec::new());
+    render_containers(win);
     if let Some(a) = auth {
         spawn(async move { a.sign_out().await }, |_| {});
     }
@@ -826,26 +1130,36 @@ pub fn load(win: &Win) {
     let (Some(id), Some(account)) = (account_id(&cfg), cfg.storage_account.clone()) else {
         win.ui.account_title.set_text("Storage account");
         win.ui.account_sub.set_text("Not chosen");
+        {
+            let mut st = win.st.borrow_mut();
+            st.storage = None;
+            st.containers.clear();
+            st.current = None;
+        }
+        render_containers(win);
+        set_files(win, Vec::new());
         show_banner(win, Some("Choose a storage account in Preferences"));
         return;
     };
     win.ui.account_title.set_text(&account);
-    win.ui.account_sub.set_text(
-        cfg.upload_container
-            .as_deref()
-            .map(|c| format!("Uploads to {c}"))
-            .as_deref()
-            .unwrap_or("No upload container"),
-    );
+    let sub = match &cfg.upload_container {
+        Some(c) => format!("Uploads to {c}"),
+        None => "No upload container".to_string(),
+    };
+    win.ui.account_sub.set_text(&sub);
     match Storage::new(&account, auth) {
         Ok(s) => win.st.borrow_mut().storage = Some(Arc::new(s)),
-        Err(e) => return toast(win, &e.to_string()),
+        Err(e) => return toast(win, &e.0),
     }
     let w = Rc::downgrade(win);
-    let arm2 = arm.clone();
     let id2 = id.clone();
+    let arm2 = arm.clone();
     spawn(async move { arm2.containers(&id2).await }, move |r| {
         let Some(win) = upgrade(&w) else { return };
+        // Ignore a reply for an account that is no longer selected.
+        if account_id(&win.st.borrow().cfg).as_deref() != Some(id.as_str()) {
+            return;
+        }
         match r {
             Ok(list) => {
                 {
@@ -854,8 +1168,13 @@ pub fn load(win: &Win) {
                         .current
                         .clone()
                         .filter(|c| list.iter().any(|x| &x.name == c));
+                    let upload = st
+                        .cfg
+                        .upload_container
+                        .clone()
+                        .filter(|c| list.iter().any(|x| &x.name == c));
                     st.current = keep
-                        .or_else(|| st.cfg.upload_container.clone())
+                        .or(upload)
                         .or_else(|| list.first().map(|c| c.name.clone()));
                     st.containers = list;
                 }
@@ -889,29 +1208,35 @@ pub fn run_checks(win: &Win) {
         move |(id, rights, accounts, containers)| {
             let Some(win) = upgrade(&w) else { return };
             let cfg = win.st.borrow().cfg.clone();
-            let mut problem = None;
-            if let Ok(a) = &accounts
-                && !a
-                    .iter()
-                    .any(|a| a.id.eq_ignore_ascii_case(&id) && a.allow_blob_public_access)
-            {
-                problem = Some("anonymous access is off on this storage account".to_string());
+            if account_id(&cfg).as_deref() != Some(id.as_str()) {
+                return;
             }
-            if let (Ok(cs), Some(up)) = (&containers, &cfg.upload_container)
-                && !cs
-                    .iter()
-                    .any(|c| &c.name == up && c.public_access == PublicAccess::Blob)
-            {
-                problem.get_or_insert(format!("{up} is not set to Blob access"));
-            }
-            if let Ok(r) = &rights
-                && !r.read_write_delete_blobs
-            {
-                problem.get_or_insert("you don't have Storage Blob Data Contributor".to_string());
-            }
-            if cfg.upload_container.is_none() {
-                problem.get_or_insert("no upload container is chosen".to_string());
-            }
+            let problem = match (&accounts, &containers, &rights) {
+                (Err(e), _, _) => Some(format!("couldn't read the storage account ({e})")),
+                (_, Err(e), _) => Some(format!("couldn't read the containers ({e})")),
+                (_, _, Err(e)) => Some(format!("couldn't read your permissions ({e})")),
+                (Ok(a), Ok(cs), Ok(r)) => {
+                    if !a
+                        .iter()
+                        .any(|a| a.id.eq_ignore_ascii_case(&id) && a.allow_blob_public_access)
+                    {
+                        Some("anonymous access is off on this storage account".to_string())
+                    } else if let Some(up) = &cfg.upload_container {
+                        if !cs
+                            .iter()
+                            .any(|c| &c.name == up && c.public_access == PublicAccess::Blob)
+                        {
+                            Some(format!("{up} is not set to Blob access"))
+                        } else if !r.read_write_delete_blobs {
+                            Some("you don't have Storage Blob Data Contributor".to_string())
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some("no upload container is chosen".to_string())
+                    }
+                }
+            };
             show_banner(
                 &win,
                 problem
@@ -932,37 +1257,76 @@ fn render_containers(win: &Win) {
     while let Some(c) = lb.first_child() {
         lb.remove(&c);
     }
-    let st = win.st.borrow();
-    for c in &st.containers {
+    let (rows, current) = {
+        let st = win.st.borrow();
+        let rows: Vec<(String, bool, &'static str)> = st
+            .containers
+            .iter()
+            .map(|c| {
+                let public = c.public_access != PublicAccess::None;
+                let tag = if st.cfg.upload_container.as_deref() == Some(c.name.as_str()) {
+                    "Uploads"
+                } else if public {
+                    "Public"
+                } else {
+                    "Private"
+                };
+                (c.name.clone(), public, tag)
+            })
+            .collect();
+        let current = st
+            .current
+            .as_ref()
+            .and_then(|cur| st.containers.iter().position(|c| &c.name == cur));
+        (rows, current)
+    };
+    for (name, public, tag) in rows {
         let b = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        let public = c.public_access != PublicAccess::None;
         b.append(&gtk::Image::from_icon_name(if public {
             "network-workgroup-symbolic"
         } else {
             "changes-prevent-symbolic"
         }));
-        let l = gtk::Label::new(Some(&c.name));
+        let l = gtk::Label::new(Some(&name));
         l.set_hexpand(true);
         l.set_xalign(0.0);
         l.set_ellipsize(gtk::pango::EllipsizeMode::End);
         b.append(&l);
-        let tag = if st.cfg.upload_container.as_deref() == Some(c.name.as_str()) {
-            "Uploads"
-        } else if public {
-            "Public"
-        } else {
-            "Private"
-        };
         b.append(&dim(tag));
         lb.append(&b);
     }
-    if let Some(i) = st
-        .current
-        .as_ref()
-        .and_then(|cur| st.containers.iter().position(|c| &c.name == cur))
-    {
+    if let Some(i) = current {
         lb.select_row(lb.row_at_index(i as i32).as_ref());
     }
+}
+
+/// Replaces the listed files, keeping the selection when the same blob is still there.
+fn set_files(win: &Win, files: Vec<BlobEntry>) {
+    let selected = win.st.borrow().selected.clone();
+    win.st.borrow_mut().files = files.clone();
+    let objs: Vec<glib::Object> = files
+        .into_iter()
+        .map(|f| glib::BoxedAnyObject::new(f).upcast())
+        .collect();
+    win.ui.store.splice(0, win.ui.store.n_items(), &objs);
+    let pos = selected.and_then(|name| {
+        (0..win.ui.filtered.n_items()).find(|&i| {
+            win.ui
+                .filtered
+                .item(i)
+                .as_ref()
+                .and_then(entry_of)
+                .is_some_and(|e| e.name == name)
+        })
+    });
+    match pos {
+        Some(i) => win.ui.selection.set_selected(i),
+        None => {
+            win.ui.selection.set_selected(gtk::INVALID_LIST_POSITION);
+            show_selection(win, None);
+        }
+    }
+    render(win);
 }
 
 fn refresh_files(win: &Win) {
@@ -971,18 +1335,22 @@ fn refresh_files(win: &Win) {
         (st.storage.clone(), st.current.clone())
     };
     let (Some(storage), Some(container)) = (storage, current) else {
-        win.st.borrow_mut().files.clear();
-        return render(win);
+        return set_files(win, Vec::new());
     };
     win.ui.busy.set_visible(true);
     let w = Rc::downgrade(win);
-    spawn(async move { storage.list(&container).await }, move |r| {
+    let c2 = container.clone();
+    spawn(async move { storage.list(&c2).await }, move |r| {
         let Some(win) = upgrade(&w) else { return };
         win.ui.busy.set_visible(running(&win) > 0);
+        // Ignore a listing for a container that is no longer shown.
+        if win.st.borrow().current.as_deref() != Some(container.as_str()) {
+            return;
+        }
         match r {
             Ok(mut files) => {
                 files.sort_by_key(|f| std::cmp::Reverse(f.last_modified));
-                win.st.borrow_mut().files = files;
+                set_files(&win, files);
             }
             Err(e) => {
                 if e.is_missing_role() {
@@ -993,10 +1361,9 @@ fn refresh_files(win: &Win) {
                 } else {
                     toast(&win, &e.0);
                 }
-                win.st.borrow_mut().files.clear();
+                set_files(&win, Vec::new());
             }
         }
-        render(&win);
     });
 }
 
@@ -1009,11 +1376,10 @@ fn running(win: &Win) -> usize {
         .count()
 }
 
-/// Redraws the content area for the current view, search and container.
+/// Updates counts, title and which view is shown. Never rebuilds the file views.
 fn render(win: &Win) {
     let ui = &win.ui;
-    let query = ui.search.text().to_lowercase();
-    let mut st = win.st.borrow_mut();
+    let st = win.st.borrow();
     ui.count_all.set_text(&st.files.len().to_string());
     ui.count_up.set_text(
         &st.transfers
@@ -1034,7 +1400,6 @@ fn render(win: &Win) {
         Some(c) => format!("{} in {c}", glib::format_size(total)),
         None => String::new(),
     });
-
     if st.view != View::Files {
         let failed = st.view == View::Failed;
         ui.title
@@ -1042,88 +1407,35 @@ fn render(win: &Win) {
         for t in &st.transfers {
             t.row.set_visible((t.status == Status::Failed) == failed);
         }
+        drop(st);
         ui.views.set_visible_child_name("transfers");
         ui.actions.set_reveal_child(false);
         return;
     }
     ui.title
         .set_text(st.current.as_deref().unwrap_or("All Files"));
-    let shown: Vec<BlobEntry> = st
-        .files
-        .iter()
-        .filter(|f| f.name.to_lowercase().contains(&query))
-        .cloned()
-        .collect();
-    st.shown = shown.iter().map(|f| f.name.clone()).collect();
-    let selected = st.selected.clone();
+    let has_selection = st.selected.is_some();
     drop(st);
-
-    while let Some(c) = ui.flow.first_child() {
-        ui.flow.remove(&c);
-    }
-    while let Some(c) = ui.list.first_child() {
-        ui.list.remove(&c);
-    }
-    for f in &shown {
-        let name = display_name(&f.name);
-        let meta = format!("{} · {}", glib::format_size(f.size), tier_text(f.tier));
-        let tile = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        tile.set_margin_top(10);
-        tile.set_margin_bottom(10);
-        tile.append(&icon_for(name));
-        let l = gtk::Label::new(Some(name));
-        l.set_wrap(true);
-        l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        l.set_lines(2);
-        l.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        l.set_justify(gtk::Justification::Center);
-        l.set_max_width_chars(18);
-        tile.append(&l);
-        tile.append(&dim(&meta));
-        tile.set_tooltip_text(Some(&f.name));
-        ui.flow.append(&tile);
-
-        let row = adw::ActionRow::builder()
-            .title(glib::markup_escape_text(name))
-            .subtitle(format!("{meta} · {}", when_text(f)))
-            .build();
-        let icon = icon_for(name);
-        icon.set_pixel_size(32);
-        row.add_prefix(&icon);
-        ui.list.append(&row);
-    }
-    let empty = shown.is_empty();
-    ui.views.set_visible_child_name(if empty {
+    let page = if ui.filtered.n_items() == 0 {
         "empty"
     } else if ui.grid_btn.is_active() {
         "grid"
     } else {
         "list"
-    });
-    match selected.and_then(|s| shown.iter().position(|f| f.name == s)) {
-        Some(i) => {
-            if let Some(c) = ui.flow.child_at_index(i as i32) {
-                ui.flow.select_child(&c);
-            }
-            ui.list.select_row(ui.list.row_at_index(i as i32).as_ref());
-        }
-        None => select(win, None),
-    }
+    };
+    ui.views.set_visible_child_name(page);
+    ui.actions.set_reveal_child(has_selection);
 }
 
-fn select(win: &Win, index: Option<i32>) {
-    let mut st = win.st.borrow_mut();
-    let entry = index
-        .and_then(|i| st.shown.get(i as usize))
-        .and_then(|n| st.files.iter().find(|f| &f.name == n))
-        .cloned();
-    st.selected = entry.as_ref().map(|e| e.name.clone());
-    let public = st
-        .current
-        .as_ref()
-        .and_then(|c| st.containers.iter().find(|x| &x.name == c))
-        .is_some_and(|c| c.public_access != PublicAccess::None);
-    drop(st);
+fn show_selection(win: &Win, entry: Option<BlobEntry>) {
+    let public = {
+        let mut st = win.st.borrow_mut();
+        st.selected = entry.as_ref().map(|e| e.name.clone());
+        st.current
+            .as_ref()
+            .and_then(|c| st.containers.iter().find(|x| &x.name == c))
+            .is_some_and(|c| c.public_access != PublicAccess::None)
+    };
     let ui = &win.ui;
     match entry {
         Some(e) => {
@@ -1157,6 +1469,9 @@ fn selected_link(win: &Win) -> Option<(String, String, String)> {
 }
 
 fn copy_selected(win: &Win) {
+    if !win.ui.copy_btn.is_sensitive() {
+        return;
+    }
     if let Some((link, _, _)) = selected_link(win) {
         win.ui.win.clipboard().set_text(&link);
         toast(win, "Link copied");
@@ -1179,18 +1494,21 @@ fn download_selected(win: &Win) {
         let (Some(win), Ok(file)) = (upgrade(&w), r) else {
             return;
         };
-        let Some(dest) = file.path() else { return };
+        let Some(dest) = file.path() else {
+            return toast(&win, "Only local folders can be downloaded to");
+        };
+        win.ui.busy.set_visible(true);
         let w = Rc::downgrade(&win);
         spawn(
             async move { storage.download(&container, &blob, &dest).await },
             move |r| {
-                if let Some(win) = upgrade(&w) {
-                    toast(
-                        &win,
-                        &r.map(|n| format!("Downloaded {}", glib::format_size(n)))
-                            .unwrap_or_else(|e| e.0),
-                    );
-                }
+                let Some(win) = upgrade(&w) else { return };
+                win.ui.busy.set_visible(running(&win) > 0);
+                toast(
+                    &win,
+                    &r.map(|n| format!("Downloaded {}", glib::format_size(n)))
+                        .unwrap_or_else(|e| e.0),
+                );
             },
         );
     });
@@ -1210,7 +1528,10 @@ fn set_tier_selected(win: &Win, tier: Tier) {
         move |r| {
             let Some(win) = upgrade(&w) else { return };
             match r {
-                Ok(()) => refresh_files(&win),
+                Ok(()) => {
+                    toast(&win, &format!("Tier set to {}", tier.as_str()));
+                    refresh_files(&win);
+                }
                 Err(e) => toast(&win, &e.0),
             }
         },
@@ -1247,6 +1568,7 @@ fn delete_selected(win: &Win) {
                 match r {
                     Ok(()) => {
                         win.st.borrow_mut().selected = None;
+                        toast(&win, "Deleted");
                         refresh_files(&win);
                     }
                     Err(e) => toast(&win, &e.0),
@@ -1272,13 +1594,10 @@ fn pick_files(win: &Win) {
     });
 }
 
-/// Dropped or picked files: asks for tiers (if set) and starts the uploads.
+/// Dropped or picked files: sizes are read in the background, then the tier dialog
+/// (if set) and the uploads.
 fn offer_upload(win: &Win, paths: Vec<PathBuf>) {
-    let (files, dirs): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| p.is_file());
-    if !dirs.is_empty() {
-        toast(win, "Folders are not uploaded, only files");
-    }
-    if files.is_empty() {
+    if paths.is_empty() {
         return;
     }
     let (ready, ask, tier, copy) = {
@@ -1299,21 +1618,50 @@ fn offer_upload(win: &Win, paths: Vec<PathBuf>) {
     if win.ui.banner.is_revealed() {
         return toast(win, &win.ui.banner.title());
     }
-    if ask {
-        dialogs::upload(win, files, tier, copy);
-    } else {
-        start_uploads(win, files.into_iter().map(|p| (p, tier)).collect(), copy);
-    }
+    let w = Rc::downgrade(win);
+    spawn(
+        async move {
+            let mut files = Vec::new();
+            let mut skipped = 0;
+            for p in paths {
+                match tokio::fs::metadata(&p).await {
+                    Ok(m) if m.is_file() => files.push((p, m.len())),
+                    _ => skipped += 1,
+                }
+            }
+            (files, skipped)
+        },
+        move |(files, skipped): (Vec<(PathBuf, u64)>, usize)| {
+            let Some(win) = upgrade(&w) else { return };
+            if skipped > 0 {
+                toast(&win, "Folders and unreadable items were skipped");
+            }
+            if files.is_empty() {
+                return;
+            }
+            if ask {
+                dialogs::upload(&win, files, tier, copy);
+            } else {
+                start_uploads(
+                    &win,
+                    files.into_iter().map(|(p, s)| (p, s, tier)).collect(),
+                    copy,
+                );
+            }
+        },
+    );
 }
 
-pub fn start_uploads(win: &Win, items: Vec<(PathBuf, Tier)>, copy: bool) {
+pub fn start_uploads(win: &Win, items: Vec<(PathBuf, u64, Tier)>, copy: bool) {
     {
         let mut st = win.st.borrow_mut();
-        st.batch.clear();
+        if st.batch_left == 0 {
+            st.batch.clear();
+        }
         st.batch_left += items.len();
         st.batch_copy = copy;
     }
-    for (path, tier) in items {
+    for (path, size, tier) in items {
         let file_name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -1323,17 +1671,23 @@ pub fn start_uploads(win: &Win, items: Vec<(PathBuf, Tier)>, copy: bool) {
             if st.cfg.random_folder {
                 naming::blob_name(&file_name, Some(&naming::random_folder()))
             } else {
+                let pending: Vec<&str> = st
+                    .transfers
+                    .iter()
+                    .filter(|t| t.status == Status::Running)
+                    .map(|t| t.blob.as_str())
+                    .collect();
                 naming::dedupe(&naming::blob_name(&file_name, None), |n| {
-                    st.files.iter().any(|f| f.name == n)
+                    st.files.iter().any(|f| f.name == n) || pending.contains(&n)
                 })
             }
         };
-        start_one(win, path, tier, blob);
+        start_one(win, path, size, tier, blob);
     }
     win.ui.nav.select_row(win.ui.nav.row_at_index(1).as_ref());
 }
 
-fn start_one(win: &Win, path: PathBuf, tier: Tier, blob: String) {
+fn start_one(win: &Win, path: PathBuf, size: u64, tier: Tier, blob: String) {
     let (storage, cfg) = {
         let st = win.st.borrow();
         (st.storage.clone(), st.cfg.clone())
@@ -1343,10 +1697,11 @@ fn start_one(win: &Win, path: PathBuf, tier: Tier, blob: String) {
         cfg.storage_account.clone(),
         cfg.upload_container.clone(),
     ) else {
+        let mut st = win.st.borrow_mut();
+        st.batch_left = st.batch_left.saturating_sub(1);
         return;
     };
     let name = display_name(&blob).to_string();
-    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
 
     let row = gtk::ListBoxRow::new();
     let b = gtk::Box::new(gtk::Orientation::Horizontal, 12);
@@ -1372,7 +1727,9 @@ fn start_one(win: &Win, path: PathBuf, tier: Tier, blob: String) {
     text.append(&bar);
     let button = gtk::Button::with_label("Cancel");
     button.set_valign(gtk::Align::Center);
-    b.append(&icon_for(&name));
+    let icon = gtk::Image::from_gicon(&icon_for(&name));
+    icon.set_pixel_size(32);
+    b.append(&icon);
     b.append(&text);
     b.append(&button);
     row.set_child(Some(&b));
@@ -1386,6 +1743,7 @@ fn start_one(win: &Win, path: PathBuf, tier: Tier, blob: String) {
         st.transfers.push(Transfer {
             id,
             path: path.clone(),
+            size,
             tier,
             blob: blob.clone(),
             link: naming::public_url(&account, &container, &blob),
@@ -1418,10 +1776,14 @@ fn start_one(win: &Win, path: PathBuf, tier: Tier, blob: String) {
         },
     };
     let sink = Arc::new(storage.sink(&container, &blob));
-    let (tx, rx) = async_channel::unbounded::<u64>();
+    let (tx, rx) = async_channel::bounded::<u64>(64);
     let w = Rc::downgrade(win);
     glib::spawn_future_local(async move {
-        while let Ok(done) = rx.recv().await {
+        while let Ok(mut done) = rx.recv().await {
+            // Only the newest progress value matters.
+            while let Ok(newer) = rx.try_recv() {
+                done = newer;
+            }
             let Some(win) = upgrade(&w) else { return };
             if let Some(t) = win
                 .st
@@ -1433,7 +1795,7 @@ fn start_one(win: &Win, path: PathBuf, tier: Tier, blob: String) {
                 t.bar.set_fraction(if size == 0 {
                     1.0
                 } else {
-                    done as f64 / size as f64
+                    (done as f64 / size as f64).min(1.0)
                 });
                 t.detail.set_text(&format!(
                     "{} of {} · {}",
@@ -1448,6 +1810,9 @@ fn start_one(win: &Win, path: PathBuf, tier: Tier, blob: String) {
     spawn(
         async move {
             let _slot = UPLOAD_SLOT.acquire().await;
+            if token.is_cancelled() {
+                return Err(UploadError::Cancelled);
+            }
             upload::upload_file(sink, job, token, move |d| {
                 let _ = tx.try_send(d);
             })
@@ -1475,7 +1840,11 @@ fn finish(win: &Win, id: u64, result: Result<u64, UploadError>) {
             Ok(_) => {
                 t.status = Status::Done;
                 t.bar.set_fraction(1.0);
-                t.detail.set_text(&format!("Done · {}", t.tier.as_str()));
+                t.detail.set_text(&format!(
+                    "Done · {} · {}",
+                    glib::format_size(t.size),
+                    t.tier.as_str()
+                ));
                 t.button.set_label("Copy Link");
             }
             Err(UploadError::Cancelled) => {
@@ -1503,7 +1872,7 @@ fn finish(win: &Win, id: u64, result: Result<u64, UploadError>) {
         let t = adw::Toast::new(if links.len() == 1 {
             "Link copied"
         } else {
-            "Links copied"
+            "Links copied, one per line"
         });
         if links.len() == 1 {
             t.set_button_label(Some("Open"));
@@ -1523,32 +1892,36 @@ fn finish(win: &Win, id: u64, result: Result<u64, UploadError>) {
         run_checks(win);
     }
     win.ui.busy.set_visible(running(win) > 0);
-    let upload_container = win.st.borrow().cfg.upload_container.clone();
-    if result.is_ok() && win.st.borrow().current == upload_container {
+    let refresh = {
+        let st = win.st.borrow();
+        result.is_ok() && st.current.is_some() && st.current == st.cfg.upload_container
+    };
+    if refresh {
         refresh_files(win);
-    } else {
-        render(win);
     }
+    render(win);
 }
 
 fn transfer_button(win: &Win, id: u64) {
-    let (status, link, retry) = {
+    let found = {
         let st = win.st.borrow();
-        let Some(t) = st.transfers.iter().find(|t| t.id == id) else {
-            return;
-        };
-        (
-            t.status,
-            t.link.clone(),
-            (t.path.clone(), t.tier, t.blob.clone()),
-        )
+        st.transfers.iter().find(|t| t.id == id).map(|t| {
+            (
+                t.status,
+                t.link.clone(),
+                t.path.clone(),
+                t.size,
+                t.tier,
+                t.blob.clone(),
+                t.token.clone(),
+            )
+        })
+    };
+    let Some((status, link, path, size, tier, blob, token)) = found else {
+        return;
     };
     match status {
-        Status::Running => {
-            if let Some(t) = win.st.borrow().transfers.iter().find(|t| t.id == id) {
-                t.token.cancel();
-            }
-        }
+        Status::Running => token.cancel(),
         Status::Done => {
             win.ui.win.clipboard().set_text(&link);
             toast(win, "Link copied");
@@ -1557,16 +1930,14 @@ fn transfer_button(win: &Win, id: u64) {
             let row = {
                 let mut st = win.st.borrow_mut();
                 let i = st.transfers.iter().position(|t| t.id == id);
-                i.map(|i| st.transfers.remove(i).row)
+                let row = i.map(|i| st.transfers.remove(i).row);
+                st.batch_left += 1;
+                row
             };
             if let Some(r) = row {
                 win.ui.transfers.remove(&r);
             }
-            {
-                let mut st = win.st.borrow_mut();
-                st.batch_left += 1;
-            }
-            start_one(win, retry.0, retry.1, retry.2);
+            start_one(win, path, size, tier, blob);
         }
     }
 }
