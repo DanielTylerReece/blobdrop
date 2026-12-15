@@ -8,7 +8,7 @@ Rust, GTK4, libadwaita. Linux only.
 
 ## Behaviour
 
-- Microsoft Entra sign-in. The storage account and container are set in Preferences.
+- Sign-in uses the Microsoft account in the browser. The storage account and container are chosen in Preferences.
 - All uploads are public. The container uses Blob-level anonymous access: blobs are readable by URL, and the container cannot be listed.
 - Each upload is stored under a random 8-character prefix, for example `drop/q7Rk2mXa/report.pdf`.
 - The access tier is chosen per file: Hot, Cool or Cold. Archive is not supported, because an archived blob cannot be read until it is rehydrated.
@@ -16,8 +16,8 @@ Rust, GTK4, libadwaita. Linux only.
 
 ## Azure requirements
 
-- An Entra app registration: public client, redirect URI `http://localhost`.
-- The Storage Blob Data Contributor role on the storage account.
+- An Entra app registration: public client, multitenant, redirect URI `http://localhost`. Its client ID is read from `BLOBDROP_CLIENT_ID` at build time. A build without it asks for a tenant ID and client ID on the first-run screen.
+- The Storage Blob Data Contributor role on the storage account. Preferences can assign it to the signed-in user if that user is allowed to assign roles.
 
 ## Build
 

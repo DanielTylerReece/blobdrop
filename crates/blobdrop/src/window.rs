@@ -18,6 +18,10 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
+/// The app's own client ID, set at build time (`BLOBDROP_CLIENT_ID`). Without it,
+/// the first-run page asks for a tenant ID and client ID.
+pub const BUILTIN_CLIENT_ID: Option<&str> = option_env!("BLOBDROP_CLIENT_ID");
+
 /// One upload at a time, so memory stays at block size × parallel blocks.
 static UPLOAD_SLOT: Semaphore = Semaphore::const_new(1);
 
@@ -75,6 +79,7 @@ pub struct Ui {
     root: gtk::Stack,
     tenant: adw::EntryRow,
     client: adw::EntryRow,
+    custom: adw::ExpanderRow,
     signin: gtk::Button,
     account_title: gtk::Label,
     account_sub: gtk::Label,
@@ -206,24 +211,37 @@ fn build(app: &adw::Application) -> Ui {
     // First run: app registration + sign in.
     let tenant = adw::EntryRow::builder().title("Tenant ID").build();
     let client = adw::EntryRow::builder().title("Client ID").build();
+    let custom = adw::ExpanderRow::builder()
+        .title("Use Your Own App Registration")
+        .subtitle("Sign in with a tenant ID and client ID")
+        .show_enable_switch(true)
+        .enable_expansion(false)
+        .build();
+    custom.add_row(&tenant);
+    custom.add_row(&client);
+    if BUILTIN_CLIENT_ID.is_none() {
+        custom.set_subtitle("This build has no built-in app registration");
+        custom.set_show_enable_switch(false);
+        custom.set_enable_expansion(true);
+        custom.set_expanded(true);
+    }
     let ids = gtk::ListBox::new();
     ids.add_css_class("boxed-list");
     ids.set_selection_mode(gtk::SelectionMode::None);
-    ids.append(&tenant);
-    ids.append(&client);
-    let signin = gtk::Button::with_label("Sign In");
+    ids.append(&custom);
+    let signin = gtk::Button::with_label("Sign In with Microsoft");
     signin.add_css_class("pill");
     signin.add_css_class("suggested-action");
     signin.set_halign(gtk::Align::Center);
     let setup_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
     setup_box.set_width_request(420);
     setup_box.set_halign(gtk::Align::Center);
-    setup_box.append(&ids);
     setup_box.append(&signin);
+    setup_box.append(&ids);
     let status = adw::StatusPage::builder()
         .icon_name("folder-remote-symbolic")
         .title("Connect to Azure")
-        .description("Enter the app registration's IDs, then sign in. Your browser opens for Microsoft sign-in.")
+        .description("Sign in with your Microsoft account. Your browser opens for sign-in.")
         .child(&setup_box)
         .build();
     let setup = adw::ToolbarView::new();
@@ -470,6 +488,7 @@ fn build(app: &adw::Application) -> Ui {
         root,
         tenant,
         client,
+        custom,
         signin,
         account_title,
         account_sub,
@@ -637,14 +656,22 @@ fn connect(win: &Win) {
 /// Restores the session from the keyring, or shows the first-run page.
 fn start(win: &Win) {
     let cfg = win.st.borrow().cfg.clone();
-    win.ui
-        .tenant
-        .set_text(cfg.tenant_id.as_deref().unwrap_or(""));
-    win.ui
-        .client
-        .set_text(cfg.client_id.as_deref().unwrap_or(""));
+    // A saved client ID means the user's own registration; none means the built-in one.
+    if cfg.client_id.is_some() {
+        win.ui.custom.set_enable_expansion(true);
+        win.ui
+            .tenant
+            .set_text(cfg.tenant_id.as_deref().unwrap_or(""));
+        win.ui
+            .client
+            .set_text(cfg.client_id.as_deref().unwrap_or(""));
+    }
     win.ui.root.set_visible_child_name("setup");
-    let (Some(tenant), Some(client_id)) = (cfg.tenant_id, cfg.client_id) else {
+    let client = cfg
+        .client_id
+        .clone()
+        .or(BUILTIN_CLIENT_ID.map(str::to_string));
+    let (Some(tenant), Some(client_id)) = (cfg.tenant_id, client) else {
         return;
     };
     let w = Rc::downgrade(win);
@@ -664,18 +691,22 @@ fn start(win: &Win) {
 }
 
 fn sign_in(win: &Win) {
-    let tenant = win.ui.tenant.text().trim().to_string();
-    let client_id = win.ui.client.text().trim().to_string();
-    if tenant.is_empty() || client_id.is_empty() {
-        toast(win, "Enter the tenant ID and client ID first");
-        return;
-    }
-    {
-        let mut st = win.st.borrow_mut();
-        st.cfg.tenant_id = Some(tenant.clone());
-        st.cfg.client_id = Some(client_id.clone());
-    }
-    save_cfg(win);
+    let own = win.ui.custom.enables_expansion() || BUILTIN_CLIENT_ID.is_none();
+    let (tenant, client_id) = if own {
+        let t = win.ui.tenant.text().trim().to_string();
+        let c = win.ui.client.text().trim().to_string();
+        if t.is_empty() || c.is_empty() {
+            toast(win, "Enter the tenant ID and client ID first");
+            return;
+        }
+        (t, c)
+    } else {
+        (
+            auth::ORGANIZATIONS.to_string(),
+            BUILTIN_CLIENT_ID.unwrap_or_default().to_string(),
+        )
+    };
+    win.st.borrow_mut().cfg.client_id = own.then(|| client_id.clone());
     win.ui.signin.set_sensitive(false);
     let app = AzApp { tenant, client_id };
     let w = Rc::downgrade(win);
@@ -711,6 +742,8 @@ fn sign_in(win: &Win) {
                     win.ui.signin.set_sensitive(true);
                     match r {
                         Ok(auth) => {
+                            win.st.borrow_mut().cfg.tenant_id = Some(auth.tenant());
+                            save_cfg(&win);
                             if !auth.remembers() {
                                 toast(&win, "No keyring found: sign-in will not be remembered");
                             }

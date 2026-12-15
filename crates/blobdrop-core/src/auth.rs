@@ -16,6 +16,8 @@ use tokio::sync::Mutex;
 
 pub const ARM_SCOPE: &str = "https://management.azure.com/user_impersonation";
 pub const STORAGE_SCOPE: &str = "https://storage.azure.com/user_impersonation";
+/// Sign-in authority when the tenant is not known yet; the real tenant comes from the token.
+pub const ORGANIZATIONS: &str = "organizations";
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
@@ -120,6 +122,14 @@ pub fn session_ended(error: &str, description: &str) -> bool {
         "AADSTS50133",
     ];
     error == "invalid_grant" && CODES.iter().any(|c| description.contains(c))
+}
+
+/// Reads a claim from a JWT's payload (no signature check: only used on our own tokens).
+pub fn claim(token: &str, name: &str) -> Option<String> {
+    let payload = token.split('.').nth(1)?;
+    let bytes = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    v.get(name)?.as_str().map(str::to_string)
 }
 
 /// Takes the redirect (full URL, or the path and query) and returns the code.
@@ -240,6 +250,7 @@ struct TokenFailure {
 
 pub struct Auth {
     app: App,
+    tenant: std::sync::RwLock<String>,
     http: reqwest::Client,
     store: Store,
     refresh: Mutex<Option<String>>,
@@ -249,7 +260,7 @@ pub struct Auth {
 impl std::fmt::Debug for Auth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Auth")
-            .field("tenant", &self.app.tenant)
+            .field("tenant", &self.tenant())
             .finish_non_exhaustive()
     }
 }
@@ -258,6 +269,7 @@ impl Auth {
     pub async fn new(app: App, store: Store) -> Self {
         let refresh = store.load().await;
         Self {
+            tenant: std::sync::RwLock::new(app.tenant.clone()),
             app,
             http: reqwest::Client::new(),
             store,
@@ -268,6 +280,11 @@ impl Auth {
 
     pub fn remembers(&self) -> bool {
         self.store.remembers()
+    }
+
+    /// The signed-in tenant: the one from the token once signed in.
+    pub fn tenant(&self) -> String {
+        self.tenant.read().expect("tenant lock").clone()
     }
 
     pub async fn is_signed_in(&self) -> bool {
@@ -290,7 +307,11 @@ impl Auth {
             ("code_verifier", verifier),
             ("scope", &scope),
         ];
-        self.request(&form, ARM_SCOPE).await.map(|_| ())
+        let (token, _) = self.request(&form, ARM_SCOPE).await?;
+        if let Some(tid) = claim(&token, "tid") {
+            *self.tenant.write().expect("tenant lock") = tid;
+        }
+        Ok(())
     }
 
     /// A valid access token for `scope`, refreshed when it has under 5 minutes left.
@@ -336,7 +357,10 @@ impl Auth {
     ) -> Result<(String, OffsetDateTime), AuthError> {
         let resp = self
             .http
-            .post(self.app.endpoint("token"))
+            .post(format!(
+                "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
+                self.tenant()
+            ))
             .form(form)
             .send()
             .await?;
@@ -407,6 +431,15 @@ mod tests {
         assert_eq!(q["redirect_uri"], "http://localhost:5000");
         assert!(q["scope"].contains("offline_access"));
         assert!(q["scope"].contains(STORAGE_SCOPE) && q["scope"].contains(ARM_SCOPE));
+    }
+
+    #[test]
+    fn claims_are_read_from_the_payload() {
+        let payload = URL_SAFE_NO_PAD.encode(r#"{"tid":"t-1","oid":"o-1"}"#);
+        let token = format!("h.{payload}.s");
+        assert_eq!(claim(&token, "tid").as_deref(), Some("t-1"));
+        assert_eq!(claim(&token, "nope"), None);
+        assert_eq!(claim("garbage", "tid"), None);
     }
 
     #[test]

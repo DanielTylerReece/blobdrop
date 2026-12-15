@@ -1,8 +1,6 @@
 //! Azure Resource Manager calls (management plane), plain REST.
 
 use crate::auth::{ARM_SCOPE, Auth, AuthError};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use reqwest::Method;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -193,10 +191,7 @@ fn rights_from(perms: &[Permission]) -> Rights {
 
 /// The signed-in user's object ID, read from the `oid` claim of an access token.
 pub fn object_id_from_token(token: &str) -> Option<String> {
-    let payload = token.split('.').nth(1)?;
-    let bytes = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
-    let v: Value = serde_json::from_slice(&bytes).ok()?;
-    v.get("oid")?.as_str().map(str::to_string)
+    crate::auth::claim(token, "oid")
 }
 
 fn new_uuid() -> String {
@@ -379,6 +374,8 @@ impl Arm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     #[test]
     fn resource_group_from_id() {
