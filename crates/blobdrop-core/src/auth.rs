@@ -26,14 +26,25 @@ pub const ORGANIZATIONS: &str = "organizations";
 pub enum AuthError {
     #[error("Network error: {0}")]
     Http(#[from] reqwest::Error),
-    #[error("Sign-in was refused: {0}")]
-    Denied(String),
+    /// Entra refused the sign-in.
+    #[error("{message}")]
+    Denied {
+        /// One short sentence for people (see `sign_in_message`).
+        message: String,
+        /// Entra's reply as it came, for the log.
+        detail: String,
+    },
     #[error("The sign-in reply did not match this request")]
     StateMismatch,
     #[error("The sign-in reply had no code")]
     MissingCode,
+    /// Entra's JSON error from the token endpoint.
     #[error("Microsoft returned {error}: {description}")]
     Token { error: String, description: String },
+    /// A token reply that was not Entra's JSON (a proxy or an outage): the status and the
+    /// start of the body.
+    #[error("Microsoft returned HTTP {status}: {body}")]
+    Status { status: u16, body: String },
     #[error("Not signed in")]
     NotSignedIn,
     #[error("Sign-in expired, sign in again")]
@@ -42,6 +53,16 @@ pub enum AuthError {
     Cancelled,
     #[error("{0}")]
     Io(#[from] std::io::Error),
+}
+
+impl AuthError {
+    /// Entra's own text behind a refusal, for the log: the message shown is shorter.
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            AuthError::Denied { detail, .. } => Some(detail),
+            _ => None,
+        }
+    }
 }
 
 pub struct Pkce {
@@ -151,6 +172,148 @@ pub fn consent_message(error: &str, description: &str) -> Option<&'static str> {
         .then_some(ADMIN_APPROVAL)
 }
 
+pub const DECLINED: &str =
+    "You declined the permissions Blobdrop needs. Sign in again and accept them.";
+pub const NOT_IN_TENANT: &str =
+    "That account is not in this organization's directory. Use a work or school account from it.";
+pub const APP_NOT_FOUND: &str =
+    "The app registration was not found in this tenant. Check the client ID and tenant ID.";
+pub const TENANT_NOT_FOUND: &str = "That tenant was not found. Check the tenant ID.";
+pub const REDIRECT_MISMATCH: &str = "The app registration needs the redirect URI http://localhost (Mobile and desktop applications).";
+
+/// Lines of an Entra error description that are only for Microsoft support.
+const SUPPORT_LINES: [&str; 3] = ["Trace ID:", "Correlation ID:", "Timestamp:"];
+
+/// The first line of `text` that says something: blank lines and Entra's support lines
+/// (Trace ID, Correlation ID, Timestamp) are skipped. Empty when there is none.
+pub fn first_line(text: &str) -> &str {
+    text.split(['\r', '\n'])
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !SUPPORT_LINES.iter().any(|p| l.starts_with(p)))
+        .unwrap_or("")
+}
+
+/// The whole AADSTS code in `description` ("AADSTS65004"), so 900023 never reads as 90002.
+fn aadsts_code(description: &str) -> Option<&str> {
+    const PREFIX: &str = "AADSTS";
+    let start = description.find(PREFIX)?;
+    let rest = &description[start..];
+    let digits = rest[PREFIX.len()..]
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len() - PREFIX.len());
+    (digits > 0).then(|| &rest[..PREFIX.len() + digits])
+}
+
+/// Plain text for the Entra codes people meet most when signing in.
+fn known_refusal(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "AADSTS65004" => DECLINED,
+        "AADSTS50020" => NOT_IN_TENANT,
+        "AADSTS700016" => APP_NOT_FOUND,
+        "AADSTS90002" | "AADSTS900023" => TENANT_NOT_FOUND,
+        "AADSTS50011" => REDIRECT_MISMATCH,
+        _ => return None,
+    })
+}
+
+/// An Entra sign-in refusal (`error` and `error_description`) as one short sentence: plain
+/// text for common codes, otherwise "Sign-in failed: " and the description's first line.
+pub fn sign_in_message(error: &str, description: &str) -> String {
+    if let Some(m) = consent_message(error, description) {
+        return m.to_string();
+    }
+    if let Some(m) = aadsts_code(description).and_then(known_refusal) {
+        return m.to_string();
+    }
+    match (first_line(description), error.trim()) {
+        ("", "") => "Sign-in failed".to_string(),
+        ("", e) => format!("Sign-in failed: {}", e.replace('_', " ")),
+        (line, _) => format!("Sign-in failed: {line}"),
+    }
+}
+
+/// A refusal from Entra: the short message to show, and the reply as it came for the log.
+fn refused(error: &str, description: &str) -> AuthError {
+    AuthError::Denied {
+        message: sign_in_message(error, description),
+        detail: format!("{error}: {description}"),
+    }
+}
+
+/// True for a GUID written 8-4-4-4-12 in hex digits, either case.
+pub fn is_guid(s: &str) -> bool {
+    const GROUPS: [usize; 5] = [8, 4, 4, 4, 12];
+    let groups: Vec<&str> = s.split('-').collect();
+    groups.len() == GROUPS.len()
+        && groups
+            .iter()
+            .zip(GROUPS)
+            .all(|(g, n)| g.len() == n && g.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// A domain name such as contoso.onmicrosoft.com: two or more dot-separated labels of
+/// letters, digits and inner hyphens, and a top-level label that is not all digits.
+fn is_domain(s: &str) -> bool {
+    let labels: Vec<&str> = s.split('.').collect();
+    let label_ok = |l: &&str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    s.len() <= 253
+        && labels.len() >= 2
+        && labels.iter().all(label_ok)
+        && labels
+            .last()
+            .is_some_and(|tld| !tld.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// True for a tenant Entra can sign in to: a GUID, a domain name, or `organizations` /
+/// `common`.
+pub fn is_tenant(s: &str) -> bool {
+    is_guid(s)
+        || ["organizations", "common"]
+            .iter()
+            .any(|t| s.eq_ignore_ascii_case(t))
+        || is_domain(s)
+}
+
+/// Which fields of the user's own app registration are not valid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BadIds {
+    pub tenant: bool,
+    pub client: bool,
+}
+
+impl std::fmt::Display for BadIds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match (self.tenant, self.client) {
+            (true, true) => "The tenant ID and client ID are not valid",
+            (true, false) => "The tenant ID is not valid: use a GUID or a domain name",
+            (false, true) => "The client ID is not valid: it must be a GUID",
+            (false, false) => "The tenant ID and client ID are valid",
+        })
+    }
+}
+
+impl std::error::Error for BadIds {}
+
+/// Checks a tenant ID and client ID before sign-in starts, so a typo is caught here and not
+/// as a Microsoft error page the app cannot see.
+pub fn check_ids(tenant: &str, client: &str) -> Result<(), BadIds> {
+    let bad = BadIds {
+        tenant: !is_tenant(tenant),
+        client: !is_guid(client),
+    };
+    if bad.tenant || bad.client {
+        Err(bad)
+    } else {
+        Ok(())
+    }
+}
+
 /// The query of a redirect (full URL, or the path and query).
 fn query_of(input: &str) -> Option<HashMap<String, String>> {
     let input = input.trim();
@@ -178,13 +341,8 @@ pub fn parse_redirect(input: &str, state: &str) -> Result<String, AuthError> {
         return Err(AuthError::StateMismatch);
     }
     if let Some(err) = q.get("error") {
-        let desc = q.get("error_description").cloned().unwrap_or_default();
-        if let Some(m) = consent_message(err, &desc) {
-            return Err(AuthError::Denied(m.to_string()));
-        }
-        return Err(AuthError::Denied(
-            format!("{err} {desc}").trim().to_string(),
-        ));
+        let desc = q.get("error_description").map(String::as_str);
+        return Err(refused(err, desc.unwrap_or_default()));
     }
     q.get("code").cloned().ok_or(AuthError::MissingCode)
 }
@@ -247,7 +405,7 @@ async fn answer(mut sock: TcpStream, state: &str) -> Option<Result<String, AuthE
     let result = parse_redirect(&target, state);
     let (status, body, ends) = match &result {
         Ok(_) => ("200 OK", page("Signed in. You can close this tab."), true),
-        Err(e @ AuthError::Denied(_)) => ("200 OK", page(&e.to_string()), true),
+        Err(e @ AuthError::Denied { .. }) => ("200 OK", page(&e.to_string()), true),
         Err(AuthError::StateMismatch) => (
             "400 Bad Request",
             page(
@@ -402,15 +560,12 @@ fn token_failure(status: u16, body: &str) -> AuthError {
         };
     }
     const MAX: usize = 300;
-    let body = body.trim();
-    let mut description: String = body.chars().take(MAX).collect();
-    if body.chars().nth(MAX).is_some() {
-        description.push('…');
+    let all = body.trim();
+    let mut body: String = all.chars().take(MAX).collect();
+    if all.chars().nth(MAX).is_some() {
+        body.push('…');
     }
-    AuthError::Token {
-        error: format!("HTTP {status}"),
-        description,
-    }
+    AuthError::Status { status, body }
 }
 
 pub struct Auth {
@@ -485,10 +640,8 @@ impl Auth {
             ("scope", &scope),
         ];
         let (token, _) = match self.request(&form, ARM_SCOPE).await {
-            Err(AuthError::Token { error, description })
-                if consent_message(&error, &description).is_some() =>
-            {
-                return Err(AuthError::Denied(ADMIN_APPROVAL.to_string()));
+            Err(AuthError::Token { error, description }) => {
+                return Err(refused(&error, &description));
             }
             r => r?,
         };
@@ -668,7 +821,7 @@ mod tests {
         );
         assert!(matches!(
             parse_redirect("/?error=consent_required&error_description=x&state=s", "s"),
-            Err(AuthError::Denied(m)) if m == ADMIN_APPROVAL
+            Err(AuthError::Denied { message, .. }) if message == ADMIN_APPROVAL
         ));
     }
 
@@ -724,7 +877,7 @@ mod tests {
         ));
         assert!(matches!(
             parse_redirect("/?error=access_denied&error_description=no&state=s", "s"),
-            Err(AuthError::Denied(m)) if m == "access_denied no"
+            Err(AuthError::Denied { message, .. }) if message == "Sign-in failed: no"
         ));
     }
 
@@ -775,16 +928,20 @@ mod tests {
             AuthError::Token { error, description } if error == "invalid_grant" && description == "AADSTS70008: x"
         ));
         let page = format!("  <html>{}</html>\n", "é".repeat(400));
-        let AuthError::Token { error, description } = token_failure(502, &page) else {
-            panic!("expected Token");
+        let AuthError::Status { status, body } = token_failure(502, &page) else {
+            panic!("expected Status");
         };
-        assert_eq!(error, "HTTP 502");
-        assert_eq!(description.chars().count(), 301);
-        assert!(description.starts_with("<html>") && description.ends_with('…'));
+        assert_eq!(status, 502);
+        assert_eq!(body.chars().count(), 301);
+        assert!(body.starts_with("<html>") && body.ends_with('…'));
         assert!(matches!(
             token_failure(503, ""),
-            AuthError::Token { error, description } if error == "HTTP 503" && description.is_empty()
+            AuthError::Status { status: 503, body } if body.is_empty()
         ));
+        assert_eq!(
+            token_failure(504, "gateway").to_string(),
+            "Microsoft returned HTTP 504: gateway"
+        );
     }
 
     #[test]
@@ -868,7 +1025,7 @@ mod tests {
         });
         let r = wait_for_redirect(&listener, "s").await;
         assert!(
-            matches!(r, Err(AuthError::Denied(ref m)) if m == "access_denied <script>x</script>")
+            matches!(r, Err(AuthError::Denied { ref message, .. }) if message == "Sign-in failed: <script>x</script>")
         );
         let page = client.await.unwrap();
         assert!(page.contains("&lt;script&gt;x&lt;/script&gt;"), "{page}");
@@ -919,6 +1076,225 @@ mod tests {
         auth.accept(reply(Some("r1")), STORAGE_SCOPE).await;
         auth.discard().await;
         assert!(!auth.is_signed_in().await);
+    }
+
+    const DECLINED_REPLY: &str = "/?error=access_denied&error_description=AADSTS65004%3a+User+declined+to+consent+to+access+the+app.%0d%0aTrace+ID%3a+0b6f3c1e-1111-4a2b-9c3d-000000000001%0d%0aCorrelation+ID%3a+5f1d2c3b-2222-4e5f-8a9b-000000000002%0d%0aTimestamp%3a+2026-12-14+22%3a10%3a05Z&state=s";
+
+    #[test]
+    fn a_declined_consent_reply_becomes_one_short_sentence() {
+        let Err(e) = parse_redirect(DECLINED_REPLY, "s") else {
+            panic!("expected a refusal");
+        };
+        assert_eq!(e.to_string(), DECLINED);
+        let detail = e.detail().expect("the reply is kept for the log");
+        assert!(detail.starts_with("access_denied: AADSTS65004: User declined"));
+        assert!(detail.contains("Trace ID: 0b6f3c1e") && detail.contains("Timestamp:"));
+        assert!(!e.to_string().contains('\n') && !e.to_string().contains('\r'));
+    }
+
+    #[tokio::test]
+    async fn the_browser_page_for_a_refusal_shows_the_short_text() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move { get(addr, DECLINED_REPLY).await });
+        let r = wait_for_redirect(&listener, "s").await;
+        assert!(matches!(r, Err(AuthError::Denied { ref message, .. }) if message == DECLINED));
+        let page = client.await.unwrap();
+        assert!(page.contains(&html_escape(DECLINED)), "{page}");
+        assert!(!page.contains("Trace ID") && !page.contains("access_denied"));
+    }
+
+    #[test]
+    fn common_entra_codes_get_plain_text() {
+        let cases = [
+            ("AADSTS65004: User declined to consent", DECLINED),
+            (
+                "AADSTS50020: User account from identity provider",
+                NOT_IN_TENANT,
+            ),
+            (
+                "AADSTS700016: Application with identifier 'x' was not found",
+                APP_NOT_FOUND,
+            ),
+            ("AADSTS90002: Tenant 'x' not found.", TENANT_NOT_FOUND),
+            (
+                "AADSTS900023: Specified tenant identifier 'x' is neither",
+                TENANT_NOT_FOUND,
+            ),
+            (
+                "AADSTS50011: The redirect URI 'x' does not match",
+                REDIRECT_MISMATCH,
+            ),
+        ];
+        for (description, expected) in cases {
+            assert_eq!(
+                sign_in_message("invalid_request", description),
+                expected,
+                "{description}"
+            );
+        }
+    }
+
+    #[test]
+    fn codes_match_whole_numbers_only() {
+        // 900023 is not 90002, 500113 is not 50011, 7000160 is not 700016.
+        assert_eq!(
+            sign_in_message("x", "AADSTS500113: No reply address"),
+            "Sign-in failed: AADSTS500113: No reply address"
+        );
+        assert_eq!(
+            sign_in_message("x", "AADSTS7000160: Something else"),
+            "Sign-in failed: AADSTS7000160: Something else"
+        );
+        assert_eq!(
+            sign_in_message("x", "AADSTS900023: bad tenant"),
+            TENANT_NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn the_admin_approval_mapping_is_kept() {
+        for (error, description) in [
+            ("consent_required", ""),
+            (
+                "invalid_grant",
+                "AADSTS65001: The user or administrator has not consented",
+            ),
+            ("access_denied", "AADSTS90094: Admin consent is required"),
+            ("access_denied", "AADSTS90095: Admin consent is required"),
+        ] {
+            assert_eq!(sign_in_message(error, description), ADMIN_APPROVAL);
+        }
+    }
+
+    #[test]
+    fn unknown_codes_show_the_first_line() {
+        assert_eq!(
+            sign_in_message(
+                "invalid_client",
+                "AADSTS7000218: The request body must contain 'client_assertion'.\r\nTrace ID: t\r\nCorrelation ID: c\r\nTimestamp: z"
+            ),
+            "Sign-in failed: AADSTS7000218: The request body must contain 'client_assertion'."
+        );
+        assert_eq!(
+            sign_in_message("access_denied", ""),
+            "Sign-in failed: access denied"
+        );
+        assert_eq!(sign_in_message("", "  \r\n "), "Sign-in failed");
+    }
+
+    #[test]
+    fn first_line_skips_blank_and_support_lines() {
+        assert_eq!(first_line("one\r\ntwo"), "one");
+        assert_eq!(first_line("\n  \r\nTrace ID: x\nsecond  \n"), "second");
+        assert_eq!(first_line("Correlation ID: c\rTimestamp: t"), "");
+        assert_eq!(first_line(""), "");
+    }
+
+    #[test]
+    fn code_redemption_refusals_are_mapped_too() {
+        let e = refused(
+            "invalid_grant",
+            "AADSTS65004: User declined.\r\nTrace ID: t",
+        );
+        assert_eq!(e.to_string(), DECLINED);
+        assert_eq!(
+            e.detail(),
+            Some("invalid_grant: AADSTS65004: User declined.\r\nTrace ID: t")
+        );
+        assert_eq!(AuthError::MissingCode.detail(), None);
+    }
+
+    #[test]
+    fn client_ids_are_guids() {
+        for ok in [
+            "90c38d7b-2782-4380-a7b3-26f99eaa34a1",
+            "90C38D7B-2782-4380-A7B3-26F99EAA34A1",
+            "00000000-0000-0000-0000-000000000000",
+        ] {
+            assert!(is_guid(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "abc",
+            "90c38d7b-2782-4380-a7b3-26f99eaa34a",
+            "90c38d7b-2782-4380-a7b3-26f99eaa34a12",
+            "90c38d7b27824380a7b326f99eaa34a1",
+            "{90c38d7b-2782-4380-a7b3-26f99eaa34a1}",
+            "90c38d7g-2782-4380-a7b3-26f99eaa34a1",
+            "90c38d7b-2782-4380-a7b3-26f99eaa34a1-",
+            " 90c38d7b-2782-4380-a7b3-26f99eaa34a1",
+            "90c38d7b_2782-4380-a7b3-26f99eaa34a1",
+        ] {
+            assert!(!is_guid(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn tenants_are_guids_domains_or_the_shared_names() {
+        for ok in [
+            "90c38d7b-2782-4380-a7b3-26f99eaa34a1",
+            "contoso.onmicrosoft.com",
+            "Contoso.OnMicrosoft.com",
+            "example.org",
+            "my-company.co.uk",
+            "x1.io",
+            "organizations",
+            "common",
+            "Organizations",
+        ] {
+            assert!(is_tenant(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "abc",
+            "contoso",
+            "contoso.",
+            ".com",
+            "a..com",
+            "-a.com",
+            "a-.com",
+            "a_b.com",
+            "contoso.onmicrosoft.com/",
+            "con toso.com",
+            "1.2.3.4",
+            "consumers",
+            "90c38d7b-2782-4380-a7b3-26f99eaa34a",
+            &format!("{}.com", "a".repeat(64)),
+            &format!("{}com", "a.".repeat(127)),
+        ] {
+            assert!(!is_tenant(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn bad_ids_name_the_field() {
+        let guid = "90c38d7b-2782-4380-a7b3-26f99eaa34a1";
+        assert_eq!(check_ids("contoso.onmicrosoft.com", guid), Ok(()));
+        let tenant = check_ids("contoso", guid).unwrap_err();
+        assert_eq!(
+            tenant,
+            BadIds {
+                tenant: true,
+                client: false
+            }
+        );
+        assert!(tenant.to_string().starts_with("The tenant ID is not valid"));
+        let client = check_ids(guid, "abc").unwrap_err();
+        assert_eq!(
+            client,
+            BadIds {
+                tenant: false,
+                client: true
+            }
+        );
+        assert!(client.to_string().starts_with("The client ID is not valid"));
+        let both = check_ids("abc", "abc").unwrap_err();
+        assert!(both.tenant && both.client);
+        assert_eq!(
+            both.to_string(),
+            "The tenant ID and client ID are not valid"
+        );
     }
 
     #[tokio::test]

@@ -103,8 +103,42 @@ pub fn config_errors() -> async_channel::Receiver<String> {
     config_error_channel().1.clone()
 }
 
+/// Adwaita gives horizontal progress bars a 150 px minimum width, which alone keeps an
+/// upload row from fitting a narrow window.
+const TRANSFER_CSS: &str = "progressbar.transfer > trough { min-width: 48px; }";
+
+/// Shortcuts. Actions that need a signed-in session are disabled while signed out, so
+/// their shortcuts do nothing then.
+const ACCELS: [(&str, &str); 5] = [
+    ("app.quit", "<Control>q"),
+    ("win.close", "<Control>w"),
+    ("win.preferences", "<Control>comma"),
+    ("win.upload", "<Control>o"),
+    ("win.search", "<Control>f"),
+];
+
+fn startup(app: &adw::Application) {
+    let quit = gtk::gio::SimpleAction::new("quit", None);
+    // Through each window's close request, so running uploads still ask first.
+    quit.connect_activate(|_, _| window::close_all());
+    app.add_action(&quit);
+    for (action, accel) in ACCELS {
+        app.set_accels_for_action(action, &[accel]);
+    }
+    let css = gtk::CssProvider::new();
+    css.load_from_string(TRANSFER_CSS);
+    if let Some(display) = gtk::gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+}
+
 fn main() -> glib::ExitCode {
     let app = adw::Application::builder().application_id(APP_ID).build();
+    app.connect_startup(startup);
     app.connect_activate(|app| {
         if let Some(w) = app.active_window() {
             w.present();

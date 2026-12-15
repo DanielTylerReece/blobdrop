@@ -122,6 +122,8 @@ pub struct State {
     /// Plain text of the banner, when it is shown.
     banner: Option<String>,
     quitting: bool,
+    /// The "Uploads Are Running" question while it is open, so a second close asks once.
+    quit_ask: Option<glib::WeakRef<adw::AlertDialog>>,
     signin: Option<PendingSignIn>,
     signin_generation: u64,
 }
@@ -129,6 +131,8 @@ pub struct State {
 pub struct Ui {
     pub win: adw::ApplicationWindow,
     toasts: adw::ToastOverlay,
+    /// The toast shown last; a new one dismisses it (see `show_toast`).
+    last_toast: RefCell<Option<adw::Toast>>,
     root: gtk::Stack,
     setup_stack: gtk::Stack,
     tenant: adw::EntryRow,
@@ -138,6 +142,7 @@ pub struct Ui {
     paste_row: adw::EntryRow,
     account_title: gtk::Label,
     account_sub: gtk::Label,
+    split: adw::NavigationSplitView,
     nav: gtk::ListBox,
     count_all: gtk::Label,
     count_up: gtk::Label,
@@ -160,7 +165,9 @@ pub struct Ui {
     actions: gtk::Revealer,
     sel_label: gtk::Label,
     tier_btn: gtk::MenuButton,
+    /// Copy Link with its label, and the icon-only one shown instead on narrow windows.
     copy_btn: gtk::Button,
+    copy_icon_btn: gtk::Button,
 }
 
 pub struct Inner {
@@ -228,22 +235,44 @@ fn session_gone(text: &str) -> bool {
         .any(|e| text.contains(&e.to_string()))
 }
 
-/// Shows `text` (plain text, never markup). An error saying the session is gone signs out
-/// instead, once: later replies from requests already in flight say the same and are dropped.
+/// Shows `text` (plain text, never markup). A toast is one line, so it shows the first line
+/// that says something; the whole text goes to stderr. An error saying the session is gone
+/// signs out instead, once: later replies from requests already in flight say the same and
+/// are dropped.
 pub fn toast(win: &Win, text: &str) {
     eprintln!("blobdrop: {text}");
     if session_gone(text) {
         if win.st.borrow().auth.is_some() {
             sign_out(win);
-            win.ui
-                .toasts
-                .add_toast(adw::Toast::new("Your sign-in ended. Sign in again."));
+            show_toast(win, adw::Toast::new("Your sign-in ended. Sign in again."));
         }
         return;
     }
-    win.ui
-        .toasts
-        .add_toast(adw::Toast::new(&glib::markup_escape_text(text)));
+    let line = match auth::first_line(text) {
+        "" => text.trim(),
+        line => line,
+    };
+    show_toast(win, adw::Toast::new(&glib::markup_escape_text(line)));
+}
+
+/// Every toast goes through here. libadwaita shows one toast at a time and pauses a toast's
+/// timeout while the window is inactive, so a new toast could wait unseen behind an old one
+/// (Copy Link, the browser takes focus, back to an error): the newest replaces the last.
+fn show_toast(win: &Win, t: adw::Toast) {
+    let w = Rc::downgrade(win);
+    t.connect_dismissed(move |t| {
+        let Some(win) = upgrade(&w) else { return };
+        let mut last = win.ui.last_toast.borrow_mut();
+        if last.as_ref() == Some(t) {
+            *last = None;
+        }
+    });
+    // The borrow ends before `dismiss`, whose `dismissed` handler borrows again.
+    let old = win.ui.last_toast.replace(Some(t.clone()));
+    if let Some(old) = old {
+        old.dismiss();
+    }
+    win.ui.toasts.add_toast(t);
 }
 
 /// libadwaita's spinner when the installed libadwaita has it (1.6 and
@@ -329,6 +358,7 @@ pub fn open(app: &adw::Application) {
             busy: 0,
             banner: None,
             quitting: false,
+            quit_ask: None,
             signin: None,
             signin_generation: 0,
         }),
@@ -487,6 +517,35 @@ fn list_factory() -> gtk::SignalListItemFactory {
     f
 }
 
+/// The smallest window (GNOME's 360×294): files are often dragged in from a file manager
+/// beside it. Breakpoints keep every page inside it; see the end of `build`.
+const MIN_WIDTH: i32 = 360;
+const MIN_HEIGHT: i32 = 294;
+/// Up to this width the search entry shrinks and Download and Delete show only icons. The
+/// side-by-side layout needs the sidebar (240) and the content header (about 580 at the
+/// largest: 11 pt text, minimize/maximize/close buttons, the busy spinner showing).
+const MEDIUM: &str = "max-width: 860sp";
+/// Up to this width the sidebar and the content are shown one at a time, and Upload and
+/// Copy Link show only icons. Above it, sidebar 240 + compacted content (about 400) fit.
+const NARROW: &str = "max-width: 680sp";
+/// Up to this width the sign-in page stacks its three buttons (side by side they need
+/// about 390 plus the page margins).
+const TINY: &str = "max-width: 440sp";
+
+/// The icon-only twin of a labelled button, shown in its place on narrow windows.
+fn icon_twin(icon: &str, label: &str, action: &str) -> gtk::Button {
+    let b = gtk::Button::builder()
+        .icon_name(icon)
+        .tooltip_text(label)
+        .action_name(action)
+        .visible(false)
+        .build();
+    b.update_property(&[gtk::accessible::Property::Label(label)]);
+    b
+}
+
+type Setters = Vec<(glib::Object, &'static str, glib::Value)>;
+
 fn build(app: &adw::Application) -> Ui {
     let win = adw::ApplicationWindow::builder()
         .application(app)
@@ -494,8 +553,14 @@ fn build(app: &adw::Application) -> Ui {
         .default_width(1120)
         .default_height(720)
         .build();
+    // With breakpoints the window has no minimum size of its own.
+    win.set_size_request(MIN_WIDTH, MIN_HEIGHT);
     let toasts = adw::ToastOverlay::new();
-    let root = gtk::Stack::new();
+    // Each page is only as wide as it needs to be, not as wide as the widest.
+    let root = gtk::Stack::builder()
+        .hhomogeneous(false)
+        .vhomogeneous(false)
+        .build();
 
     // Restoring a session.
     let spinner = new_spinner();
@@ -538,8 +603,11 @@ fn build(app: &adw::Application) -> Ui {
 
     let wait_spin = new_spinner();
     wait_spin.set_size_request(32, 32);
-    let wait_text = gtk::Label::new(Some("Finish signing in in your browser."));
+    let wait_text = gtk::Label::new(Some("Complete the sign-in in your browser."));
     wait_text.add_css_class("heading");
+    wait_text.set_wrap(true);
+    wait_text.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    wait_text.set_justify(gtk::Justification::Center);
     let again = gtk::Button::builder()
         .label("Open Browser Again")
         .action_name("win.signin-open")
@@ -713,10 +781,13 @@ fn build(app: &adw::Application) -> Ui {
         .action_name("win.upload")
         .build();
     upload_btn.add_css_class("suggested-action");
+    let upload_icon = icon_twin("document-send-symbolic", "Upload", "win.upload");
+    upload_icon.add_css_class("suggested-action");
     let head = adw::HeaderBar::new();
     head.pack_start(&title);
     head.set_title_widget(Some(&search));
     head.pack_end(&upload_btn);
+    head.pack_end(&upload_icon);
     head.pack_end(&busy);
     head.pack_end(&toggles);
 
@@ -736,7 +807,8 @@ fn build(app: &adw::Application) -> Ui {
     let grid = gtk::GridView::builder()
         .model(&selection)
         .factory(&grid_factory())
-        .min_columns(2)
+        // One column fits a narrow window; wider ones still get as many as fit.
+        .min_columns(1)
         .max_columns(10)
         .build();
     grid.set_margin_top(12);
@@ -783,7 +855,10 @@ fn build(app: &adw::Application) -> Ui {
         .label("Download…")
         .action_name("win.download")
         .build();
+    let download_icon = icon_twin("folder-download-symbolic", "Download…", "win.download");
     let tier_btn = gtk::MenuButton::builder().label("Tier").build();
+    // Ellipsizes rather than overflowing if a large font still does not fit.
+    tier_btn.set_can_shrink(true);
     let tier_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
     for t in Tier::ALL {
         let b = gtk::Button::with_label(t.as_str());
@@ -798,11 +873,15 @@ fn build(app: &adw::Application) -> Ui {
         .action_name("win.delete")
         .build();
     delete.add_css_class("destructive-action");
+    let delete_icon = icon_twin("user-trash-symbolic", "Delete", "win.delete");
+    delete_icon.add_css_class("destructive-action");
     let copy_btn = gtk::Button::builder()
         .label("Copy Link")
         .action_name("win.copy-link")
         .build();
     copy_btn.add_css_class("suggested-action");
+    let copy_icon_btn = icon_twin("edit-copy-symbolic", "Copy Link", "win.copy-link");
+    copy_icon_btn.add_css_class("suggested-action");
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     bar.set_margin_top(8);
     bar.set_margin_bottom(8);
@@ -811,9 +890,12 @@ fn build(app: &adw::Application) -> Ui {
     for w in [
         sel_label.upcast_ref::<gtk::Widget>(),
         download.upcast_ref(),
+        download_icon.upcast_ref(),
         tier_btn.upcast_ref(),
         delete.upcast_ref(),
+        delete_icon.upcast_ref(),
         copy_btn.upcast_ref(),
+        copy_icon_btn.upcast_ref(),
     ] {
         bar.append(w);
     }
@@ -834,15 +916,56 @@ fn build(app: &adw::Application) -> Ui {
     split.set_sidebar(Some(&adw::NavigationPage::new(&side_tb, "Blobdrop")));
     split.set_content(Some(&adw::NavigationPage::new(&content_tb, "Files")));
     split.set_min_sidebar_width(240.0);
+    // Collapsed, the files show first: they are the drop target. Back shows the sidebar.
+    split.set_show_content(true);
     root.add_named(&split, Some("main"));
 
     toasts.set_child(Some(&root));
     win.set_content(Some(&toasts));
+
+    // Only one breakpoint applies at a time (the last that matches), so each narrower one
+    // repeats the wider ones' setters.
+    let set = |obj: &dyn AsRef<glib::Object>, prop: &'static str, value: glib::Value| {
+        (obj.as_ref().clone(), prop, value)
+    };
+    let medium: Setters = vec![
+        set(&search, "width-request", (-1i32).to_value()),
+        set(&download, "visible", false.to_value()),
+        set(&download_icon, "visible", true.to_value()),
+        set(&delete, "visible", false.to_value()),
+        set(&delete_icon, "visible", true.to_value()),
+    ];
+    let mut narrow = medium.clone();
+    narrow.extend([
+        set(&split, "collapsed", true.to_value()),
+        set(&toggles, "visible", false.to_value()),
+        set(&upload_btn, "visible", false.to_value()),
+        set(&upload_icon, "visible", true.to_value()),
+        set(&copy_btn, "visible", false.to_value()),
+        set(&copy_icon_btn, "visible", true.to_value()),
+        set(&setup_stack, "width-request", (-1i32).to_value()),
+    ]);
+    let mut tiny = narrow.clone();
+    tiny.push(set(
+        &wait_buttons,
+        "orientation",
+        gtk::Orientation::Vertical.to_value(),
+    ));
+    for (condition, setters) in [(MEDIUM, &medium), (NARROW, &narrow), (TINY, &tiny)] {
+        let condition =
+            adw::BreakpointCondition::parse(condition).expect("valid breakpoint condition");
+        let bp = adw::Breakpoint::new(condition);
+        for (obj, prop, value) in setters {
+            bp.add_setter(obj, prop, Some(value));
+        }
+        win.add_breakpoint(bp);
+    }
     let [count_all, count_up, count_failed]: [gtk::Label; 3] =
         counts.try_into().expect("three counts");
     Ui {
         win,
         toasts,
+        last_toast: RefCell::new(None),
         root,
         setup_stack,
         tenant,
@@ -852,6 +975,7 @@ fn build(app: &adw::Application) -> Ui {
         paste_row,
         account_title,
         account_sub,
+        split,
         nav,
         count_all,
         count_up,
@@ -875,6 +999,7 @@ fn build(app: &adw::Application) -> Ui {
         sel_label,
         tier_btn,
         copy_btn,
+        copy_icon_btn,
     }
 }
 
@@ -937,14 +1062,37 @@ fn connect(win: &Win) {
             toast(w, "Sign-in link copied");
         }
     });
-    action(win, "signin-cancel", None, |w, _| {
-        let pending = w.st.borrow_mut().signin.take();
-        if let Some(s) = pending {
-            s.cancel.cancel();
-        }
-        // The page goes back now; the task's own result arrives later and is ignored.
-        end_sign_in(w);
+    action(win, "signin-cancel", None, |w, _| cancel_sign_in(w));
+    // Same path as the window's close button: running uploads ask first.
+    action(win, "close", None, |w, _| w.ui.win.close());
+    action(win, "search", None, |w, _| {
+        // Collapsed, the search entry is on the content page.
+        w.ui.split.set_show_content(true);
+        w.ui.search.grab_focus();
     });
+    set_signed_in_actions(win, false);
+
+    // Escape on the waiting page cancels the sign-in. Bubble phase: whatever has focus
+    // (a dialog, a popover) handles Escape first.
+    let keys = gtk::EventControllerKey::new();
+    let w = Rc::downgrade(win);
+    keys.connect_key_pressed(move |_, key, _, mods| {
+        let Some(win) = upgrade(&w) else {
+            return glib::Propagation::Proceed;
+        };
+        let held = gdk::ModifierType::CONTROL_MASK
+            | gdk::ModifierType::SHIFT_MASK
+            | gdk::ModifierType::ALT_MASK
+            | gdk::ModifierType::SUPER_MASK;
+        let waiting = win.ui.root.visible_child_name().as_deref() == Some("setup")
+            && win.ui.setup_stack.visible_child_name().as_deref() == Some("waiting");
+        if key == gdk::Key::Escape && !mods.intersects(held) && waiting {
+            cancel_sign_in(&win);
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    win.ui.win.add_controller(keys);
 
     let w = Rc::downgrade(win);
     win.ui.signin.connect_clicked(move |_| {
@@ -952,6 +1100,16 @@ fn connect(win: &Win) {
             sign_in(&win);
         }
     });
+    // Own app registration: Enter in either field signs in; editing clears the error mark.
+    for row in [&win.ui.tenant, &win.ui.client] {
+        let w = Rc::downgrade(win);
+        row.connect_entry_activated(move |_| {
+            if let Some(win) = upgrade(&w) {
+                sign_in(&win);
+            }
+        });
+        row.connect_changed(|row| row.remove_css_class("error"));
+    }
     let w = Rc::downgrade(win);
     win.ui.paste_row.connect_apply(move |row| {
         let Some(win) = upgrade(&w) else { return };
@@ -967,6 +1125,8 @@ fn connect(win: &Win) {
                 row.set_text("");
                 let _ = tx.try_send(code);
             }
+            // The address was this sign-in's reply, and it says why sign-in failed.
+            Err(e @ AuthError::Denied { .. }) => refusal(&win, &e),
             Err(e) => toast(&win, &format!("That address didn't work: {e}")),
         }
     });
@@ -986,9 +1146,18 @@ fn connect(win: &Win) {
         }
         render(&win);
     });
+    // Collapsed, choosing in the sidebar shows the content (also for the row already
+    // selected, which `row-selected` does not report).
+    let w = Rc::downgrade(win);
+    win.ui.nav.connect_row_activated(move |_, _| {
+        if let Some(win) = upgrade(&w) {
+            win.ui.split.set_show_content(true);
+        }
+    });
     let w = Rc::downgrade(win);
     win.ui.containers.connect_row_activated(move |_, row| {
         let Some(win) = upgrade(&w) else { return };
+        win.ui.split.set_show_content(true);
         let name = win
             .st
             .borrow()
@@ -1060,6 +1229,16 @@ fn connect(win: &Win) {
         if running(&win) == 0 || win.st.borrow().quitting {
             return glib::Propagation::Proceed;
         }
+        // Already asking (Ctrl+Q or Ctrl+W pressed again): one question is enough.
+        let asking = win
+            .st
+            .borrow()
+            .quit_ask
+            .as_ref()
+            .is_some_and(|d| d.upgrade().is_some());
+        if asking {
+            return glib::Propagation::Stop;
+        }
         let d = adw::AlertDialog::new(
             Some("Uploads Are Running"),
             Some("Quitting now cancels them. Their links will not work."),
@@ -1074,9 +1253,54 @@ fn connect(win: &Win) {
                 win.ui.win.close();
             }
         });
+        let w = Rc::downgrade(&win);
+        d.connect_closed(move |_| {
+            if let Some(win) = upgrade(&w) {
+                win.st.borrow_mut().quit_ask = None;
+            }
+        });
+        win.st.borrow_mut().quit_ask = Some(d.downgrade());
         d.present(Some(window));
         glib::Propagation::Stop
     });
+}
+
+/// Actions that need a signed-in session, with their shortcuts: off while signed out.
+fn set_signed_in_actions(win: &Win, on: bool) {
+    for name in [
+        "upload",
+        "preferences",
+        "search",
+        "refresh",
+        "new-container",
+    ] {
+        if let Some(a) = win
+            .ui
+            .win
+            .lookup_action(name)
+            .and_downcast::<gio::SimpleAction>()
+        {
+            a.set_enabled(on);
+        }
+    }
+}
+
+/// Closes every window through its close request, so running uploads still ask first.
+pub fn close_all() {
+    let windows: Vec<adw::ApplicationWindow> =
+        OPEN.with(|o| o.borrow().iter().map(|w| w.ui.win.clone()).collect());
+    // OPEN is not borrowed here: closing can destroy a window, which updates it.
+    for w in windows {
+        w.close();
+    }
+}
+
+/// Shows a sign-in refusal: its short message, and Entra's full reply on stderr.
+fn refusal(win: &Win, e: &AuthError) {
+    if let Some(detail) = e.detail() {
+        eprintln!("blobdrop: sign-in refused: {detail}");
+    }
+    toast(win, &e.to_string());
 }
 
 /// Restores the session from the keyring, or shows the first-run page.
@@ -1122,16 +1346,45 @@ fn start(win: &Win) {
 fn end_sign_in(win: &Win) {
     win.st.borrow_mut().signin = None;
     win.ui.signin.set_sensitive(true);
+    win.ui.paste_row.set_text("");
     win.ui.setup_stack.set_visible_child_name("start");
 }
 
+/// Cancel, or Escape on the waiting page.
+fn cancel_sign_in(win: &Win) {
+    let pending = win.st.borrow_mut().signin.take();
+    if let Some(s) = pending {
+        s.cancel.cancel();
+    }
+    // The page goes back now; the task's own result arrives later and is ignored.
+    end_sign_in(win);
+}
+
 fn sign_in(win: &Win) {
+    // Enter in a field while a sign-in is starting or waiting does not start another.
+    if !win.ui.signin.get_sensitive() {
+        return;
+    }
     let own = win.ui.custom.enables_expansion() || BUILTIN_CLIENT_ID.is_none();
     let (tenant, client_id) = if own {
         let t = win.ui.tenant.text().trim().to_string();
         let c = win.ui.client.text().trim().to_string();
+        let mark = |row: &adw::EntryRow, bad: bool| {
+            if bad {
+                row.add_css_class("error");
+            }
+        };
         if t.is_empty() || c.is_empty() {
+            mark(&win.ui.tenant, t.is_empty());
+            mark(&win.ui.client, c.is_empty());
             toast(win, "Enter the tenant ID and client ID first");
+            return;
+        }
+        // A typo would only show as an error page in the browser, which the app never sees.
+        if let Err(bad) = auth::check_ids(&t, &c) {
+            mark(&win.ui.tenant, bad.tenant);
+            mark(&win.ui.client, bad.client);
+            toast(win, &bad.to_string());
             return;
         }
         (t, c)
@@ -1142,6 +1395,7 @@ fn sign_in(win: &Win) {
         )
     };
     win.ui.signin.set_sensitive(false);
+    win.ui.paste_row.set_text("");
     let generation = {
         let mut st = win.st.borrow_mut();
         st.signin_generation += 1;
@@ -1240,7 +1494,7 @@ fn sign_in(win: &Win) {
                             }
                         }
                         Err(AuthError::Cancelled) => {}
-                        Err(e) => toast(&win, &e.to_string()),
+                        Err(e) => refusal(&win, &e),
                     }
                 },
             );
@@ -1254,6 +1508,7 @@ fn connected(win: &Win, auth: Arc<Auth>) {
         st.arm = Some(Arc::new(Arm::new(auth.clone())));
         st.auth = Some(auth);
     }
+    set_signed_in_actions(win, true);
     win.ui.root.set_visible_child_name("main");
     load(win);
 }
@@ -1278,6 +1533,7 @@ pub fn sign_out(win: &Win) {
     if let Some(a) = auth {
         spawn(async move { a.sign_out().await }, |_| {});
     }
+    set_signed_in_actions(win, false);
     win.ui.root.set_visible_child_name("setup");
 }
 
@@ -1682,12 +1938,12 @@ fn show_selection(win: &Win, entry: Option<BlobEntry>) {
             ui.tier_btn
                 .set_label(&format!("Tier: {}", tier_text(e.tier)));
             let linkable = public && e.tier != BlobTier::Archive;
+            const NO_LINK: &str = "Private container or archived file: no public link";
             ui.copy_btn.set_sensitive(linkable);
-            ui.copy_btn.set_tooltip_text(if linkable {
-                None
-            } else {
-                Some("Private container or archived file: no public link")
-            });
+            ui.copy_btn.set_tooltip_text((!linkable).then_some(NO_LINK));
+            ui.copy_icon_btn.set_sensitive(linkable);
+            ui.copy_icon_btn
+                .set_tooltip_text(Some(if linkable { "Copy Link" } else { NO_LINK }));
             ui.actions.set_reveal_child(true);
         }
         None => ui.actions.set_reveal_child(false),
@@ -1961,6 +2217,8 @@ pub fn start_uploads(win: &Win, items: Vec<(PathBuf, u64, Tier)>, copy: bool) {
         start_one(win, job);
     }
     win.ui.nav.select_row(win.ui.nav.row_at_index(1).as_ref());
+    // Collapsed, the uploads show even when they were dropped on the sidebar.
+    win.ui.split.set_show_content(true);
 }
 
 fn start_one(win: &Win, job: Job) {
@@ -1998,7 +2256,11 @@ fn start_one(win: &Win, job: Job) {
         tier.as_str()
     ));
     detail.set_xalign(0.0);
+    // A long error must not widen the window; the whole text is in the tooltip.
+    detail.set_ellipsize(gtk::pango::EllipsizeMode::End);
     let bar = gtk::ProgressBar::new();
+    // Adwaita gives progress bars a 150 px minimum; see `TRANSFER_CSS` in main.rs.
+    bar.add_css_class("transfer");
     text.append(&title);
     text.append(&detail);
     text.append(&bar);
@@ -2160,7 +2422,7 @@ fn settle(win: &Win, batch: u64, link: Option<String>, failed: bool) {
                 }
             });
         }
-        win.ui.toasts.add_toast(t);
+        show_toast(win, t);
     }
     let back = b.failed == 0 && win.st.borrow().view == View::Uploading && running(win) == 0;
     if back {
@@ -2220,11 +2482,14 @@ fn finish(win: &Win, id: u64, result: Result<u64, UploadError>) {
             Err(UploadError::Cancelled) => {
                 t.status = Status::Cancelled;
                 t.detail.set_text("Cancelled");
+                t.detail.set_tooltip_text(None);
                 t.button.set_label("Retry");
             }
             Err(e) => {
                 t.status = Status::Failed;
-                t.detail.set_text(&format!("Failed: {e}"));
+                let text = format!("Failed: {e}");
+                t.detail.set_text(auth::first_line(&text));
+                t.detail.set_tooltip_text(Some(&text));
                 t.button.set_label("Retry");
             }
         }

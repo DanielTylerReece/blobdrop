@@ -110,6 +110,8 @@ pub fn upload(win: &Win, files: Vec<(PathBuf, u64)>, default: Tier, copy: bool) 
     let size = window_dim(&format!("{} in total", glib::format_size(total)));
     size.set_hexpand(true);
     size.set_xalign(0.0);
+    // Shrinks first, so the dialog fits a narrow (360 px) window.
+    size.set_ellipsize(gtk::pango::EllipsizeMode::End);
     let cancel = gtk::Button::with_label("Cancel");
     let go_label = if n == 1 {
         "Upload".to_string()
