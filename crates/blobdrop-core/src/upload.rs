@@ -46,6 +46,9 @@ pub enum UploadError {
     },
     #[error("The file changed while it was uploading")]
     FileChanged,
+    /// A blob of that name was created while this one uploaded (the commit refuses to replace it).
+    #[error("A file with this name already exists in the container")]
+    Exists,
     #[error(transparent)]
     TooLarge(#[from] TooLarge),
     #[error("{0}")]
@@ -93,7 +96,14 @@ pub async fn upload_file<S: BlockSink>(
         let len = block_size.min(size - index * block_size) as usize;
         let mut buf = vec![0u8; len];
         tokio::select! {
-            r = file.read_exact(&mut buf) => { r.map_err(read_err)?; }
+            r = file.read_exact(&mut buf) => match r {
+                Ok(_) => {}
+                // The file is shorter than when the upload started.
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Err(UploadError::FileChanged);
+                }
+                Err(e) => return Err(read_err(e)),
+            },
             _ = cancel.cancelled() => return Err(UploadError::Cancelled),
         }
         let id = blocks::block_id(index);
@@ -113,7 +123,13 @@ pub async fn upload_file<S: BlockSink>(
     if cancel.is_cancelled() {
         return Err(UploadError::Cancelled);
     }
-    sink.commit(ids, job.commit).await?;
+    sink.commit(ids, job.commit).await.map_err(|e| {
+        if e.0.contains("BlobAlreadyExists") {
+            UploadError::Exists
+        } else {
+            UploadError::Service(e)
+        }
+    })?;
     progress(size);
     Ok(size)
 }
@@ -148,6 +164,8 @@ mod tests {
         max_in_flight: AtomicUsize,
         fail_at: Option<usize>,
         grow_file_on_first_stage: Option<PathBuf>,
+        truncate_file_on_first_stage: Option<PathBuf>,
+        commit_error: Option<String>,
     }
 
     impl BlockSink for FakeSink {
@@ -172,6 +190,16 @@ mod tests {
                     .write_all(b"x")
                     .unwrap();
             }
+            if n == 1
+                && let Some(p) = &self.truncate_file_on_first_stage
+            {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(p)
+                    .unwrap()
+                    .set_len(0)
+                    .unwrap();
+            }
             if self.fail_at == Some(n) {
                 Err(SinkError("503 Server Busy".into()))
             } else {
@@ -179,6 +207,9 @@ mod tests {
             }
         }
         async fn commit(&self, ids: Vec<String>, opts: CommitOptions) -> Result<(), SinkError> {
+            if let Some(e) = &self.commit_error {
+                return Err(SinkError(e.clone()));
+            }
             *self.committed.lock().unwrap() = Some((ids, opts));
             Ok(())
         }
@@ -280,6 +311,37 @@ mod tests {
         let r = upload_file(sink.clone(), job(path), CancellationToken::new(), |_| {}).await;
         assert!(matches!(r, Err(UploadError::FileChanged)));
         assert!(sink.committed.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_file_that_shrinks_while_staging_is_a_change_not_a_read_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = file_of(&dir, 6 * MIB as usize);
+        let sink = Arc::new(FakeSink {
+            truncate_file_on_first_stage: Some(path.clone()),
+            ..Default::default()
+        });
+        let r = upload_file(sink.clone(), job(path), CancellationToken::new(), |_| {}).await;
+        assert!(matches!(r, Err(UploadError::FileChanged)), "{r:?}");
+        assert!(sink.committed.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_existing_blob_is_reported_as_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = file_of(&dir, 10);
+        let sink = Arc::new(FakeSink {
+            commit_error: Some("BlobAlreadyExists: The specified blob already exists.".into()),
+            ..Default::default()
+        });
+        let r = upload_file(sink, job(path.clone()), CancellationToken::new(), |_| {}).await;
+        assert!(matches!(r, Err(UploadError::Exists)), "{r:?}");
+        let other = Arc::new(FakeSink {
+            commit_error: Some("ServerBusy: try later".into()),
+            ..Default::default()
+        });
+        let r = upload_file(other, job(path), CancellationToken::new(), |_| {}).await;
+        assert!(matches!(r, Err(UploadError::Service(_))), "{r:?}");
     }
 
     #[tokio::test]

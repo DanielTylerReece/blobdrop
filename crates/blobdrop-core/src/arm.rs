@@ -153,12 +153,51 @@ fn resource_group(id: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Azure action pattern match: case-insensitive, `*` matches any remainder.
+/// Azure action pattern match: case-insensitive glob, each `*` matches any run of characters.
 fn action_matches(pattern: &str, action: &str) -> bool {
-    let (p, a) = (pattern.to_ascii_lowercase(), action.to_ascii_lowercase());
-    match p.find('*') {
-        Some(i) => a.starts_with(&p[..i]) && a.ends_with(&p[i + 1..]) && a.len() >= p.len() - 1,
-        None => p == a,
+    let p = pattern.to_ascii_lowercase().into_bytes();
+    let a = action.to_ascii_lowercase().into_bytes();
+    let (mut pi, mut ai) = (0, 0);
+    // Last `*` seen and where in `a` its current match ends, for backtracking.
+    let mut star: Option<(usize, usize)> = None;
+    while ai < a.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            star = Some((pi, ai));
+            pi += 1;
+        } else if pi < p.len() && p[pi] == a[ai] {
+            pi += 1;
+            ai += 1;
+        } else if let Some((sp, sa)) = star {
+            // Let the last `*` swallow one more character and retry.
+            pi = sp + 1;
+            ai = sa + 1;
+            star = Some((sp, sa + 1));
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|c| *c == b'*')
+}
+
+fn container_url(account_id: &str, name: &str) -> String {
+    format!("{BASE}{account_id}/blobServices/default/containers/{name}?api-version={STORAGE_API}")
+}
+
+fn access_body(access: PublicAccess) -> Value {
+    let level = match access {
+        PublicAccess::None => "None",
+        PublicAccess::Blob => "Blob",
+        PublicAccess::Container => "Container",
+    };
+    json!({ "properties": { "publicAccess": level } })
+}
+
+/// A GET of the container: 404 means it does not exist.
+fn exists_from(r: Result<Value, ArmError>) -> Result<bool, ArmError> {
+    match r {
+        Ok(_) => Ok(true),
+        Err(ArmError::Status { status: 404, .. }) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -295,35 +334,52 @@ impl Arm {
             .collect())
     }
 
-    /// Creates the container, or changes its access level if it exists.
-    pub async fn put_container(
+    /// Whether a container of that name exists on the account.
+    pub async fn container_exists(&self, account_id: &str, name: &str) -> Result<bool, ArmError> {
+        exists_from(
+            self.call(Method::GET, &container_url(account_id, name), None)
+                .await,
+        )
+    }
+
+    /// Creates a container. PUT is create-or-replace in ARM, so it replaces the access
+    /// level of a container that already exists: check [`Arm::container_exists`] first,
+    /// and change an existing container with [`Arm::set_container_access`].
+    pub async fn create_container(
         &self,
         account_id: &str,
         name: &str,
         access: PublicAccess,
     ) -> Result<(), ArmError> {
-        let url = format!(
-            "{BASE}{account_id}/blobServices/default/containers/{name}?api-version={STORAGE_API}"
-        );
-        let level = match access {
-            PublicAccess::None => "None",
-            PublicAccess::Blob => "Blob",
-            PublicAccess::Container => "Container",
-        };
         self.call(
             Method::PUT,
-            &url,
-            Some(json!({ "properties": { "publicAccess": level } })),
+            &container_url(account_id, name),
+            Some(access_body(access)),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Changes the access level of an existing container (Blob Containers - Update, PATCH).
+    /// Fails when the container does not exist.
+    pub async fn set_container_access(
+        &self,
+        account_id: &str,
+        name: &str,
+        access: PublicAccess,
+    ) -> Result<(), ArmError> {
+        self.call(
+            Method::PATCH,
+            &container_url(account_id, name),
+            Some(access_body(access)),
         )
         .await?;
         Ok(())
     }
 
     pub async fn delete_container(&self, account_id: &str, name: &str) -> Result<(), ArmError> {
-        let url = format!(
-            "{BASE}{account_id}/blobServices/default/containers/{name}?api-version={STORAGE_API}"
-        );
-        self.call(Method::DELETE, &url, None).await?;
+        self.call(Method::DELETE, &container_url(account_id, name), None)
+            .await?;
         Ok(())
     }
 
@@ -443,6 +499,62 @@ mod tests {
             "Microsoft.Compute/*",
             "Microsoft.Storage/x"
         ));
+    }
+
+    #[test]
+    fn globs_take_any_number_of_wildcards() {
+        assert!(action_matches(
+            "Microsoft.Storage/*/blobServices/*/read",
+            "microsoft.storage/storageAccounts/blobServices/default/READ"
+        ));
+        assert!(!action_matches(
+            "Microsoft.Storage/*/blobServices/*/read",
+            "Microsoft.Storage/storageAccounts/fileServices/default/read"
+        ));
+        assert!(action_matches("*/read", "a/b/c/read"));
+        assert!(action_matches("a**b", "ab"));
+        assert!(action_matches("*a*b*", "xxaYYbzz"));
+        assert!(!action_matches("*a*b*", "xxbYYazz"));
+        assert!(action_matches("a*a", "aaa"));
+        assert!(!action_matches("a*a", "a"));
+        assert!(action_matches("", ""));
+        assert!(!action_matches("", "a"));
+        assert!(!action_matches("abc", "ab"));
+        assert!(action_matches(
+            "Microsoft.Authorization/*/Write",
+            "Microsoft.Authorization/roleAssignments/write"
+        ));
+    }
+
+    #[test]
+    fn a_missing_container_is_not_an_error() {
+        let status = |s: u16| ArmError::Status {
+            status: s,
+            code: "ContainerNotFound".into(),
+            message: "nope".into(),
+        };
+        assert!(exists_from(Ok(json!({"name": "drop"}))).unwrap());
+        assert!(!exists_from(Err(status(404))).unwrap());
+        assert!(matches!(
+            exists_from(Err(status(403))),
+            Err(ArmError::Status { status: 403, .. })
+        ));
+    }
+
+    #[test]
+    fn access_bodies_and_container_urls() {
+        assert_eq!(
+            access_body(PublicAccess::Blob),
+            json!({ "properties": { "publicAccess": "Blob" } })
+        );
+        assert_eq!(
+            access_body(PublicAccess::None),
+            json!({ "properties": { "publicAccess": "None" } })
+        );
+        assert_eq!(
+            container_url("/subscriptions/s/x/storageAccounts/a", "drop"),
+            "https://management.azure.com/subscriptions/s/x/storageAccounts/a/blobServices/default/containers/drop?api-version=2023-05-01"
+        );
     }
 
     #[test]

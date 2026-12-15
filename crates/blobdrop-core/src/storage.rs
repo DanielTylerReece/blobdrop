@@ -4,7 +4,8 @@ use crate::auth::Auth;
 use crate::model::Tier;
 use crate::upload::{BlockSink, CommitOptions, SinkError};
 use azure_core::credentials::TokenCredential;
-use azure_core::http::Url;
+use azure_core::error::ErrorKind;
+use azure_core::http::{Etag, Url};
 use azure_core::time::OffsetDateTime;
 use azure_storage_blob::models::{
     AccessTier, BlockBlobClientCommitBlockListOptions, BlockLookupList,
@@ -13,8 +14,8 @@ use azure_storage_blob::{BlobContainerClient, BlobServiceClient, BlockBlobClient
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
-use futures::TryStreamExt;
-use std::path::Path;
+use futures::{Stream, TryStreamExt};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 
@@ -24,8 +25,116 @@ pub struct StorageError(pub String);
 
 impl From<azure_core::Error> for StorageError {
     fn from(e: azure_core::Error) -> Self {
-        StorageError(e.to_string())
+        let code = match e.kind() {
+            ErrorKind::HttpResponse { error_code, .. } => error_code.clone(),
+            _ => None,
+        };
+        StorageError(describe(&e.to_string(), code.as_deref()))
     }
+}
+
+/// The text between `<name>` and `</name>`, if both are there.
+fn tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}>");
+    let start = text.find(&open)? + open.len();
+    let len = text[start..].find(&format!("</{name}>"))?;
+    Some(&text[start..start + len])
+}
+
+fn unescape_xml(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// `<Code>` and `<Message>` from a storage service XML error body, as "Code: Message".
+/// Only the message's first line is kept (the rest is the request ID and time).
+pub fn xml_error(text: &str) -> Option<String> {
+    let code = unescape_xml(tag(text, "Code")?.trim());
+    if code.is_empty() {
+        return None;
+    }
+    let message = tag(text, "Message")
+        .map(|m| unescape_xml(m.lines().next().unwrap_or("").trim()))
+        .filter(|m| !m.is_empty());
+    Some(match message {
+        Some(m) => format!("{code}: {m}"),
+        None => code,
+    })
+}
+
+/// Plain error text: the XML code and message when the body has them, else the text,
+/// prefixed with the `x-ms-error-code` header when the text does not already carry it.
+fn describe(text: &str, code: Option<&str>) -> String {
+    if let Some(m) = xml_error(text) {
+        return m;
+    }
+    match code {
+        Some(c) if !c.is_empty() && !text.contains(c) => format!("{c}: {text}"),
+        _ => text.to_string(),
+    }
+}
+
+/// `.<file name>.<8 random chars>.blobdrop-part` next to `dest`: hidden, and unique so it
+/// never collides with a sibling or another download of the same name.
+fn part_path(dest: &Path) -> PathBuf {
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // Keep the whole name within the usual 255-byte limit.
+    let mut cut = name.len().min(200);
+    while !name.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let file = format!(
+        ".{}.{}.blobdrop-part",
+        &name[..cut],
+        crate::naming::random_folder()
+    );
+    match dest.parent() {
+        Some(dir) => dir.join(file),
+        None => PathBuf::from(file),
+    }
+}
+
+/// Writes `body` to a fresh temporary file beside `dest`, then renames it into place.
+/// On any error the temporary file is removed and `dest` is left untouched.
+async fn save_stream<S, E>(mut body: S, dest: &Path) -> Result<u64, StorageError>
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin,
+    StorageError: From<E>,
+{
+    let io = |e: std::io::Error| StorageError(format!("{}: {e}", dest.display()));
+    let part = part_path(dest);
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part)
+        .await
+        .map_err(io)?;
+    let written = async {
+        let mut n = 0u64;
+        while let Some(chunk) = body.try_next().await? {
+            file.write_all(&chunk).await.map_err(io)?;
+            n += chunk.len() as u64;
+        }
+        file.flush().await.map_err(io)?;
+        file.sync_all().await.map_err(io)?;
+        Ok::<_, StorageError>(n)
+    }
+    .await;
+    drop(file);
+    let result = match written {
+        Ok(n) => tokio::fs::rename(&part, dest).await.map(|_| n).map_err(io),
+        Err(e) => Err(e),
+    };
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&part).await;
+    }
+    result
 }
 
 impl StorageError {
@@ -132,31 +241,19 @@ impl Storage {
         Ok(())
     }
 
-    /// Streams the blob to `dest` through a `.part` file, renamed when complete.
+    /// Streams the blob to `dest` through a hidden temporary file, renamed when complete.
     pub async fn download(
         &self,
         container: &str,
         blob: &str,
         dest: &Path,
     ) -> Result<u64, StorageError> {
-        let io = |e: std::io::Error| StorageError(format!("{}: {e}", dest.display()));
         let resp = self
             .container(container)
             .blob_client(blob)
             .download(None)
             .await?;
-        let mut body = resp.body;
-        let part = dest.with_extension("part");
-        let mut file = tokio::fs::File::create(&part).await.map_err(io)?;
-        let mut n = 0u64;
-        while let Some(chunk) = body.try_next().await? {
-            file.write_all(&chunk).await.map_err(io)?;
-            n += chunk.len() as u64;
-        }
-        file.flush().await.map_err(io)?;
-        drop(file);
-        tokio::fs::rename(&part, dest).await.map_err(io)?;
-        Ok(n)
+        save_stream(resp.body, dest).await
     }
 }
 
@@ -178,7 +275,7 @@ impl BlockSink for AzureSink {
             .stage_block(&id, len, data.into(), None)
             .await
             .map(|_| ())
-            .map_err(|e| SinkError(e.to_string()))
+            .map_err(|e| SinkError(StorageError::from(e).0))
     }
 
     async fn commit(&self, block_ids: Vec<String>, opts: CommitOptions) -> Result<(), SinkError> {
@@ -195,16 +292,18 @@ impl BlockSink for AzureSink {
             tier: Some(tier_to(opts.tier)),
             blob_content_type: Some(opts.content_type),
             blob_content_disposition: opts.content_disposition,
+            // Never replace a blob that already exists: the service answers 409 BlobAlreadyExists.
+            if_none_match: Some(Etag::from("*")),
             ..Default::default()
         };
         let body = list
             .try_into()
-            .map_err(|e: azure_core::Error| SinkError(e.to_string()))?;
+            .map_err(|e: azure_core::Error| SinkError(StorageError::from(e).0))?;
         self.blob
             .commit_block_list(body, Some(options))
             .await
             .map(|_| ())
-            .map_err(|e| SinkError(e.to_string()))
+            .map_err(|e| SinkError(StorageError::from(e).0))
     }
 }
 
@@ -234,5 +333,116 @@ mod tests {
     fn missing_role_is_recognised() {
         assert!(StorageError("403 AuthorizationPermissionMismatch".into()).is_missing_role());
         assert!(!StorageError("404 BlobNotFound".into()).is_missing_role());
+    }
+
+    const CONFLICT: &str = "409: \u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?><Error>\
+        <Code>BlobAlreadyExists</Code><Message>The specified blob already exists.\n\
+        RequestId:0f1e\nTime:2026-12-14T10:00:00.0000000Z</Message></Error>";
+
+    #[test]
+    fn xml_error_bodies_become_code_and_message() {
+        assert_eq!(
+            xml_error(CONFLICT).as_deref(),
+            Some("BlobAlreadyExists: The specified blob already exists.")
+        );
+        assert_eq!(
+            xml_error("<Error><Code>X</Code><Message>a &amp; b &lt;c&gt; &quot;d&quot; &apos;e&apos;</Message></Error>")
+                .as_deref(),
+            Some("X: a & b <c> \"d\" 'e'")
+        );
+        assert_eq!(
+            xml_error("<Error><Code>OnlyCode</Code></Error>").as_deref(),
+            Some("OnlyCode")
+        );
+        assert_eq!(xml_error("403 Forbidden"), None);
+        assert_eq!(xml_error("<Error><Code></Code></Error>"), None);
+    }
+
+    #[test]
+    fn error_text_prefers_the_xml_then_the_header_code() {
+        assert_eq!(
+            describe(CONFLICT, Some("BlobAlreadyExists")),
+            "BlobAlreadyExists: The specified blob already exists."
+        );
+        assert_eq!(describe("404", Some("BlobNotFound")), "BlobNotFound: 404");
+        assert_eq!(
+            describe("409 BlobBeingRehydrated", Some("BlobBeingRehydrated")),
+            "409 BlobBeingRehydrated"
+        );
+        assert_eq!(describe("timed out", None), "timed out");
+        let e = azure_core::Error::with_message(azure_core::error::ErrorKind::Io, CONFLICT);
+        assert_eq!(
+            StorageError::from(e).0,
+            "BlobAlreadyExists: The specified blob already exists."
+        );
+    }
+
+    #[test]
+    fn part_files_are_hidden_unique_siblings() {
+        let dest = Path::new("/d/report.pdf");
+        let a = part_path(dest);
+        assert_eq!(a.parent(), Some(Path::new("/d")));
+        let name = a.file_name().unwrap().to_str().unwrap();
+        let middle = name
+            .strip_prefix(".report.pdf.")
+            .and_then(|r| r.strip_suffix(".blobdrop-part"))
+            .unwrap();
+        assert_eq!(middle.len(), 8);
+        assert!(middle.bytes().all(|b| b.is_ascii_alphanumeric()));
+        assert_ne!(a, part_path(dest));
+        assert_eq!(
+            part_path(Path::new("bare.txt")).parent(),
+            Some(Path::new(""))
+        );
+        let long = format!("/d/{}", "é".repeat(200));
+        let p = part_path(Path::new(&long));
+        assert!(p.file_name().unwrap().len() <= 255);
+    }
+
+    fn chunks(
+        parts: Vec<Result<&'static [u8], &'static str>>,
+    ) -> impl futures::Stream<Item = azure_core::Result<Bytes>> + Unpin {
+        futures::stream::iter(parts.into_iter().map(|p| {
+            p.map(Bytes::from_static)
+                .map_err(|m| azure_core::Error::with_message(azure_core::error::ErrorKind::Io, m))
+        }))
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[tokio::test]
+    async fn a_download_lands_whole_and_leaves_siblings_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("report.pdf");
+        std::fs::write(dir.path().join("report.part"), b"mine").unwrap();
+        let n = save_stream(chunks(vec![Ok(b"hello "), Ok(b"world")]), &dest)
+            .await
+            .unwrap();
+        assert_eq!(n, 11);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello world");
+        assert_eq!(
+            std::fs::read(dir.path().join("report.part")).unwrap(),
+            b"mine"
+        );
+        assert_eq!(names(dir.path()), ["report.part", "report.pdf"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_download_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("report.pdf");
+        let r = save_stream(chunks(vec![Ok(b"hello "), Err("connection reset")]), &dest).await;
+        assert_eq!(r.unwrap_err().0, "connection reset");
+        assert!(names(dir.path()).is_empty());
+        let missing = dir.path().join("no-such-dir").join("x");
+        assert!(save_stream(chunks(vec![Ok(b"x")]), &missing).await.is_err());
+        assert!(names(dir.path()).is_empty());
     }
 }

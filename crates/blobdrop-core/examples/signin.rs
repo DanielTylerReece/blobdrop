@@ -42,10 +42,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("Copy that address (http://localhost:{port}/?code=...) here and press Enter.\n");
         let pasted = async {
             let mut line = String::new();
-            tokio::io::BufReader::new(tokio::io::stdin())
+            match tokio::io::BufReader::new(tokio::io::stdin())
                 .read_line(&mut line)
                 .await
-                .map(|_| line)
+            {
+                // No terminal input (stdin closed): wait for the browser instead.
+                Ok(0) => std::future::pending::<std::io::Result<String>>().await,
+                r => r.map(|_| line),
+            }
         };
         let code = tokio::select! {
             r = wait_for_redirect(&listener, &state) => r?,

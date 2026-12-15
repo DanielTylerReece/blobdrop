@@ -3,7 +3,7 @@
 use crate::spawn;
 use crate::window::{self, Win};
 use adw::prelude::*;
-use blobdrop_core::arm::PublicAccess;
+use blobdrop_core::arm::{ArmError, PublicAccess};
 use blobdrop_core::model::Tier;
 use blobdrop_core::naming;
 use gtk::glib;
@@ -19,7 +19,7 @@ fn tier_index(t: Tier) -> u32 {
 fn tier_row(title: &str, subtitle: &str, selected: Tier) -> adw::ComboRow {
     adw::ComboRow::builder()
         .title(glib::markup_escape_text(title))
-        .subtitle(subtitle)
+        .subtitle(glib::markup_escape_text(subtitle))
         .model(&gtk::StringList::new(&TIERS))
         .selected(tier_index(selected))
         .build()
@@ -45,9 +45,9 @@ pub fn upload(win: &Win, files: Vec<(PathBuf, u64)>, default: Tier, copy: bool) 
         .build();
 
     let group = adw::PreferencesGroup::builder()
-        .description(format!(
+        .description(glib::markup_escape_text(&format!(
             "To {container} on {account}. Anyone with a file's link can download it."
-        ))
+        )))
         .build();
     let all = tier_row("All Files", "Set one tier for every file", default);
     group.add(&all);
@@ -142,7 +142,9 @@ pub fn upload(win: &Win, files: Vec<(PathBuf, u64)>, default: Tier, copy: bool) 
     let d = dialog.downgrade();
     let w = Rc::downgrade(win);
     let copy_w = copy_row.downgrade();
-    go.connect_clicked(move |_| {
+    go.connect_clicked(move |button| {
+        // One click starts the uploads; a second one must not start them again.
+        button.set_sensitive(false);
         let (Some(win), Some(dialog)) = (w.upgrade(), d.upgrade()) else {
             return;
         };
@@ -175,6 +177,7 @@ pub fn new_container(win: &Win) {
     let (Some(arm), Some(id)) = (arm, window::account_id(&cfg)) else {
         return window::toast(win, "Choose a storage account in Preferences first");
     };
+    let account = cfg.storage_account.clone().unwrap_or_default();
     let d = adw::AlertDialog::new(Some("New Container"), None);
     let name = adw::EntryRow::builder().title("Name").build();
     let public = adw::SwitchRow::builder()
@@ -216,15 +219,29 @@ pub fn new_container(win: &Win) {
             PublicAccess::None
         };
         let make_upload = use_up.is_active();
-        let (arm, id) = (arm.clone(), id.clone());
-        let n2 = n.clone();
+        let (arm, id2, n2) = (arm.clone(), id.clone(), n.clone());
+        let (id, account) = (id.clone(), account.clone());
         let w = Rc::downgrade(&win);
+        window::busy(&win, true);
         spawn(
-            async move { arm.put_container(&id, &n2, access).await },
+            async move {
+                // PUT would replace an existing container's access level: never send it for one.
+                if arm.container_exists(&id2, &n2).await? {
+                    return Ok(false);
+                }
+                arm.create_container(&id2, &n2, access).await?;
+                Ok::<_, ArmError>(true)
+            },
             move |r| {
                 let Some(win) = w.upgrade() else { return };
+                window::busy(&win, false);
+                // The account may have changed while the request ran.
+                let same = window::account_id(&win.st.borrow().cfg).as_deref() == Some(id.as_str());
                 match r {
-                    Ok(()) => {
+                    Ok(false) => {
+                        window::toast(&win, &format!("A container named {n} already exists"))
+                    }
+                    Ok(true) if same => {
                         if make_upload {
                             win.st.borrow_mut().cfg.upload_container = Some(n.clone());
                             window::save_cfg(&win);
@@ -232,6 +249,7 @@ pub fn new_container(win: &Win) {
                         window::toast(&win, &format!("Created {n}"));
                         window::load(&win);
                     }
+                    Ok(true) => window::toast(&win, &format!("Created {n} on {account}")),
                     Err(e) => window::toast(&win, &e.to_string()),
                 }
             },

@@ -2,7 +2,8 @@
 //! `cargo run --example livetest -- <storage-account-name>`
 //!
 //! Signs in (browser, or paste the final address), then works only inside a temporary
-//! container it creates and deletes. Report: stdout and ~/.cache/blobdrop/livetest.log.
+//! container it creates and deletes. The container is deleted at the end even when a step
+//! fails or panics. Report: stdout and ~/.cache/blobdrop/livetest.log.
 
 use blobdrop_core::arm::{Arm, PublicAccess, StorageAccount};
 use blobdrop_core::auth::{self, App, Auth, ORGANIZATIONS, Store};
@@ -11,6 +12,7 @@ use blobdrop_core::model::Tier;
 use blobdrop_core::naming;
 use blobdrop_core::storage::{BlobTier, Storage};
 use blobdrop_core::upload::{CommitOptions, UploadError, UploadJob, upload_file};
+use futures::FutureExt;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -54,12 +56,12 @@ fn sha(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn random_bytes(n: usize) -> Vec<u8> {
+fn random_bytes(n: usize) -> Result<Vec<u8>, String> {
     let mut v = vec![0u8; n];
     for chunk in v.chunks_mut(1 << 16) {
-        getrandom::fill(chunk).expect("random");
+        getrandom::fill(chunk).map_err(|e| e.to_string())?;
     }
-    v
+    Ok(v)
 }
 
 async fn sign_in() -> Result<Arc<Auth>, String> {
@@ -87,10 +89,14 @@ async fn sign_in() -> Result<Arc<Auth>, String> {
     );
     let pasted = async {
         let mut line = String::new();
-        tokio::io::BufReader::new(tokio::io::stdin())
+        match tokio::io::BufReader::new(tokio::io::stdin())
             .read_line(&mut line)
             .await
-            .map(|_| line)
+        {
+            // No terminal input (stdin closed): wait for the browser instead.
+            Ok(0) => std::future::pending::<std::io::Result<String>>().await,
+            r => r.map(|_| line),
+        }
     };
     let code = tokio::select! {
         r = auth::wait_for_redirect(&listener, &state) => r.map_err(|e| e.to_string())?,
@@ -111,7 +117,7 @@ async fn upload(
     parallel: usize,
     cancel: Option<CancellationToken>,
 ) -> Result<String, UploadError> {
-    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    let name = file_name(path);
     let blob = naming::blob_name(&name, Some(&naming::random_folder()));
     let job = UploadJob {
         path: path.to_path_buf(),
@@ -136,6 +142,24 @@ async fn upload(
     Ok(blob)
 }
 
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Everything that runs inside the temporary container.
+struct Ctx<'a> {
+    arm: &'a Arm,
+    auth: &'a Arc<Auth>,
+    account: &'a StorageAccount,
+    id: &'a str,
+    temp: &'a str,
+    dir: &'a Path,
+    granted: bool,
+    files: &'a [(PathBuf, Vec<u8>, Tier, u64, usize)],
+}
+
 #[tokio::main]
 async fn main() {
     let Some(account_name) = std::env::args().nth(1) else {
@@ -147,7 +171,6 @@ async fn main() {
         failed: 0,
     };
     let dir = tempfile::tempdir().expect("tempdir");
-    let anon = reqwest::Client::new();
 
     let auth = match sign_in().await {
         Ok(a) => a,
@@ -213,9 +236,51 @@ async fn main() {
         Ok(format!("{r:?}"))
     });
 
+    // Test files are written before the container exists, so nothing after it can fail early.
+    let mut files: Vec<(PathBuf, Vec<u8>, Tier, u64, usize)> = Vec::new();
+    let prepared = step!(rep, "prepare test files", {
+        let specs: [(&str, Vec<u8>, Tier, u64, usize); 4] = [
+            ("empty.txt", Vec::new(), Tier::Hot, 8, 4),
+            (
+                "hello.txt",
+                b"hello from blobdrop\n".repeat(50),
+                Tier::Cool,
+                8,
+                4,
+            ),
+            ("Résumé #1.pdf", random_bytes(3000)?, Tier::Cold, 8, 4),
+            (
+                "big.bin",
+                random_bytes(20 * MIB as usize + 777)?,
+                Tier::Hot,
+                4,
+                4,
+            ),
+        ];
+        for (name, data, tier, block, par) in specs {
+            let path = dir.path().join(name);
+            std::fs::write(&path, &data).map_err(|e| format!("{}: {e}", path.display()))?;
+            files.push((path, data, tier, block, par));
+        }
+        Ok(format!("{} files", files.len()))
+    });
+    if !prepared {
+        return finish(&rep);
+    }
+
     let temp = format!("blobdrop-test-{}", naming::random_folder().to_lowercase());
-    if !step!(rep, &format!("create container {temp} (Blob)"), {
-        arm.put_container(&id, &temp, PublicAccess::Blob)
+    // Set once a create was sent: from then on the container is ours to delete.
+    let mut attempted = false;
+    let created = step!(rep, &format!("create container {temp} (Blob)"), {
+        if arm
+            .container_exists(&id, &temp)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            return Err(format!("{temp} already exists; not touching it"));
+        }
+        attempted = true;
+        arm.create_container(&id, &temp, PublicAccess::Blob)
             .await
             .map_err(|e| e.to_string())?;
         let c = arm.containers(&id).await.map_err(|e| e.to_string())?;
@@ -223,231 +288,52 @@ async fn main() {
             Some(PublicAccess::Blob) => Ok("access level Blob".into()),
             other => Err(format!("access level {other:?}")),
         }
-    }) {
-        return finish(&rep);
-    }
-
-    let storage = Storage::new(&account.name, auth.clone()).expect("storage client");
-    let ready = step!(rep, "data access (waits up to 10 min after a grant)", {
-        let deadline = Instant::now() + Duration::from_secs(if granted { 600 } else { 60 });
-        loop {
-            match storage.list(&temp).await {
-                Ok(_) => break Ok("list works".into()),
-                Err(e) if e.is_missing_role() && Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_secs(20)).await
-                }
-                Err(e) => break Err(e.0),
-            }
-        }
     });
 
-    if ready {
-        let files: Vec<(PathBuf, Vec<u8>, Tier, u64, usize)> = vec![
-            (dir.path().join("empty.txt"), Vec::new(), Tier::Hot, 8, 4),
-            (
-                dir.path().join("hello.txt"),
-                b"hello from blobdrop\n".repeat(50),
-                Tier::Cool,
-                8,
-                4,
-            ),
-            (
-                dir.path().join("Résumé #1.pdf"),
-                random_bytes(3000),
-                Tier::Cold,
-                8,
-                4,
-            ),
-            (
-                dir.path().join("big.bin"),
-                random_bytes(20 * MIB as usize + 777),
-                Tier::Hot,
-                4,
-                4,
-            ),
-        ];
-        let mut uploaded: Vec<(String, String, Tier, PathBuf)> = Vec::new();
-        for (path, data, tier, block, par) in &files {
-            std::fs::write(path, data).unwrap();
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            step!(
-                rep,
-                &format!(
-                    "upload {name} ({}, {} bytes, {block} MiB blocks)",
-                    tier.as_str(),
-                    data.len()
-                ),
-                {
-                    let blob = upload(&storage, &temp, path, *tier, *block, *par, None)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    uploaded.push((blob.clone(), sha(data), *tier, path.clone()));
-                    Ok(blob)
-                }
+    if created {
+        let ctx = Ctx {
+            arm: &arm,
+            auth: &auth,
+            account: &account,
+            id: &id,
+            temp: &temp,
+            dir: dir.path(),
+            granted,
+            files: &files,
+        };
+        // A panic in a step must not skip the cleanup below.
+        let outcome = std::panic::AssertUnwindSafe(exercise(&mut rep, &ctx))
+            .catch_unwind()
+            .await;
+        if let Err(p) = outcome {
+            let msg = p
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_else(|| "unknown panic".into());
+            rep.record(
+                "test steps",
+                Instant::now(),
+                Err(format!("panicked: {msg}")),
             );
         }
+    }
 
-        step!(rep, "list shows sizes and tiers", {
-            let list = storage.list(&temp).await.map_err(|e| e.0)?;
-            for (blob, _, tier, path) in &uploaded {
-                let e = list
-                    .iter()
-                    .find(|e| &e.name == blob)
-                    .ok_or(format!("{blob} missing"))?;
-                let size = std::fs::metadata(path).unwrap().len();
-                if e.size != size || e.tier != BlobTier::Online(*tier) {
-                    return Err(format!(
-                        "{blob}: size {} tier {:?}, expected {size} {tier:?}",
-                        e.size, e.tier
-                    ));
-                }
-            }
-            Ok(format!("{} blobs match", uploaded.len()))
-        });
-
-        for (blob, hash, _, path) in &uploaded {
-            let link = naming::public_url(&account.name, &temp, blob);
-            step!(rep, &format!("anonymous download {}", blob), {
-                let r = anon.get(&link).send().await.map_err(|e| e.to_string())?;
-                let status = r.status();
-                let disp = r
-                    .headers()
-                    .get("content-disposition")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_string();
-                let ctype = r
-                    .headers()
-                    .get("content-type")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_string();
-                let body = r.bytes().await.map_err(|e| e.to_string())?;
-                if !status.is_success() || sha(&body) != *hash || !disp.starts_with("attachment") {
-                    return Err(format!(
-                        "status {status}, sha ok={}, disposition '{disp}'",
-                        sha(&body) == *hash
-                    ));
-                }
-                let name = path.file_name().unwrap().to_string_lossy();
-                Ok(format!(
-                    "200, content matches, {ctype}, {}",
-                    if name.ends_with(".pdf") {
-                        disp
-                    } else {
-                        "attachment".into()
-                    }
-                ))
-            });
-        }
-
-        step!(rep, "anonymous container listing is refused", {
-            let url = format!(
-                "https://{}.blob.core.windows.net/{temp}?restype=container&comp=list",
-                account.name
-            );
-            let r = anon.get(&url).send().await.map_err(|e| e.to_string())?;
-            if r.status().is_success() {
-                Err("listing returned 200: container is enumerable".into())
-            } else {
-                Ok(format!("{}", r.status()))
-            }
-        });
-        step!(
-            rep,
-            "anonymous guess of a name without the random folder is 404",
+    if attempted {
+        step!(rep, &format!("delete container {temp}"), {
+            if !arm
+                .container_exists(&id, &temp)
+                .await
+                .map_err(|e| e.to_string())?
             {
-                let url = naming::public_url(&account.name, &temp, "hello.txt");
-                let r = anon.get(&url).send().await.map_err(|e| e.to_string())?;
-                if r.status().as_u16() == 404 {
-                    Ok("404".into())
-                } else {
-                    Err(format!("{}", r.status()))
-                }
+                return Ok("never created, nothing to delete".into());
             }
-        );
-
-        if let Some((blob, _, _, _)) = uploaded.iter().find(|u| u.2 == Tier::Cool).cloned() {
-            step!(rep, "change tier Cool -> Hot", {
-                storage
-                    .set_tier(&temp, &blob, Tier::Hot)
-                    .await
-                    .map_err(|e| e.0)?;
-                let list = storage.list(&temp).await.map_err(|e| e.0)?;
-                match list.iter().find(|e| e.name == blob).map(|e| e.tier) {
-                    Some(BlobTier::Online(Tier::Hot)) => Ok("now Hot".into()),
-                    other => Err(format!("tier {other:?}")),
-                }
-            });
-        }
-
-        if let Some((blob, hash, _, _)) =
-            uploaded.iter().find(|u| u.3.ends_with("big.bin")).cloned()
-        {
-            step!(rep, "download big.bin", {
-                let dest = dir.path().join("big.download");
-                let n = storage
-                    .download(&temp, &blob, &dest)
-                    .await
-                    .map_err(|e| e.0)?;
-                let got = sha(&std::fs::read(&dest).unwrap());
-                if got == hash {
-                    Ok(format!("{n} bytes, sha256 matches"))
-                } else {
-                    Err("sha256 differs".into())
-                }
-            });
-            step!(rep, "cancel mid-upload publishes nothing", {
-                let token = CancellationToken::new();
-                let path = dir.path().join("big.bin");
-                match upload(&storage, &temp, &path, Tier::Hot, 4, 1, Some(token)).await {
-                    Err(UploadError::Cancelled) => {}
-                    other => return Err(format!("expected Cancelled, got {other:?}")),
-                }
-                let list = storage.list(&temp).await.map_err(|e| e.0)?;
-                if list.len() == uploaded.len() {
-                    Ok("no new blob".into())
-                } else {
-                    Err(format!("{} blobs listed", list.len()))
-                }
-            });
-        }
-
-        step!(rep, "delete every test blob", {
-            for (blob, ..) in &uploaded {
-                storage.delete(&temp, blob).await.map_err(|e| e.0)?;
-            }
-            let list = storage.list(&temp).await.map_err(|e| e.0)?;
-            if list.is_empty() {
-                Ok("container empty".into())
-            } else {
-                Err(format!("{} left", list.len()))
-            }
+            arm.delete_container(&id, &temp)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok("deleted".into())
         });
-        if let Some((blob, ..)) = uploaded.first() {
-            let link = naming::public_url(&account.name, &temp, blob);
-            step!(rep, "deleted link is 404", {
-                let s = anon
-                    .get(&link)
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .status();
-                if s.as_u16() == 404 {
-                    Ok("404".into())
-                } else {
-                    Err(format!("{s}"))
-                }
-            });
-        }
     }
-
-    step!(rep, &format!("delete container {temp}"), {
-        arm.delete_container(&id, &temp)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok("deleted".into())
-    });
     step!(rep, "other containers unchanged", {
         let after = arm.containers(&id).await.map_err(|e| e.to_string())?;
         let b = before.as_ref().map_err(|e| e.clone())?;
@@ -469,13 +355,286 @@ async fn main() {
     finish(&rep);
 }
 
+async fn exercise(rep: &mut Report, ctx: &Ctx<'_>) {
+    let (arm, id, temp) = (ctx.arm, ctx.id, ctx.temp);
+
+    step!(
+        rep,
+        "container_exists: true for it, false for an unused name",
+        {
+            let unused = format!("blobdrop-none-{}", naming::random_folder().to_lowercase());
+            let yes = arm
+                .container_exists(id, temp)
+                .await
+                .map_err(|e| e.to_string())?;
+            let no = arm
+                .container_exists(id, &unused)
+                .await
+                .map_err(|e| e.to_string())?;
+            if yes && !no {
+                Ok("true / false".into())
+            } else {
+                Err(format!("{temp}={yes} {unused}={no}"))
+            }
+        }
+    );
+
+    step!(rep, "set access None then Blob (PATCH)", {
+        let level = |cs: Vec<blobdrop_core::arm::Container>| {
+            cs.into_iter()
+                .find(|c| c.name == temp)
+                .map(|c| c.public_access)
+        };
+        arm.set_container_access(id, temp, PublicAccess::None)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mid = level(arm.containers(id).await.map_err(|e| e.to_string())?);
+        arm.set_container_access(id, temp, PublicAccess::Blob)
+            .await
+            .map_err(|e| e.to_string())?;
+        let end = level(arm.containers(id).await.map_err(|e| e.to_string())?);
+        if mid == Some(PublicAccess::None) && end == Some(PublicAccess::Blob) {
+            Ok("None, then Blob".into())
+        } else {
+            Err(format!("after None: {mid:?}, after Blob: {end:?}"))
+        }
+    });
+
+    let storage = match Storage::new(&ctx.account.name, ctx.auth.clone()) {
+        Ok(s) => s,
+        Err(e) => {
+            rep.record("storage client", Instant::now(), Err(e.0));
+            return;
+        }
+    };
+    let ready = step!(rep, "data access (waits up to 10 min after a grant)", {
+        let deadline = Instant::now() + Duration::from_secs(if ctx.granted { 600 } else { 60 });
+        loop {
+            match storage.list(temp).await {
+                Ok(_) => break Ok("list works".into()),
+                Err(e) if e.is_missing_role() && Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_secs(20)).await
+                }
+                Err(e) => break Err(e.0),
+            }
+        }
+    });
+    if !ready {
+        return;
+    }
+
+    let anon = reqwest::Client::new();
+    let mut uploaded: Vec<(String, String, Tier, PathBuf)> = Vec::new();
+    for (path, data, tier, block, par) in ctx.files {
+        let name = file_name(path);
+        step!(
+            rep,
+            &format!(
+                "upload {name} ({}, {} bytes, {block} MiB blocks)",
+                tier.as_str(),
+                data.len()
+            ),
+            {
+                let blob = upload(&storage, temp, path, *tier, *block, *par, None)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                uploaded.push((blob.clone(), sha(data), *tier, path.clone()));
+                Ok(blob)
+            }
+        );
+    }
+
+    step!(rep, "list shows sizes and tiers", {
+        let list = storage.list(temp).await.map_err(|e| e.0)?;
+        for (blob, _, tier, path) in &uploaded {
+            let e = list
+                .iter()
+                .find(|e| &e.name == blob)
+                .ok_or(format!("{blob} missing"))?;
+            let size = std::fs::metadata(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .len();
+            if e.size != size || e.tier != BlobTier::Online(*tier) {
+                return Err(format!(
+                    "{blob}: size {} tier {:?}, expected {size} {tier:?}",
+                    e.size, e.tier
+                ));
+            }
+        }
+        Ok(format!("{} blobs match", uploaded.len()))
+    });
+
+    for (blob, hash, _, path) in &uploaded {
+        let link = naming::public_url(&ctx.account.name, temp, blob);
+        step!(rep, &format!("anonymous download {}", blob), {
+            let r = anon.get(&link).send().await.map_err(|e| e.to_string())?;
+            let status = r.status();
+            let disp = r
+                .headers()
+                .get("content-disposition")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let ctype = r
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let body = r.bytes().await.map_err(|e| e.to_string())?;
+            if !status.is_success() || sha(&body) != *hash || !disp.starts_with("attachment") {
+                return Err(format!(
+                    "status {status}, sha ok={}, disposition '{disp}'",
+                    sha(&body) == *hash
+                ));
+            }
+            Ok(format!(
+                "200, content matches, {ctype}, {}",
+                if file_name(path).ends_with(".pdf") {
+                    disp
+                } else {
+                    "attachment".into()
+                }
+            ))
+        });
+    }
+
+    step!(rep, "anonymous container listing is refused", {
+        let url = format!(
+            "https://{}.blob.core.windows.net/{temp}?restype=container&comp=list",
+            ctx.account.name
+        );
+        let r = anon.get(&url).send().await.map_err(|e| e.to_string())?;
+        if r.status().is_success() {
+            Err("listing returned 200: container is enumerable".into())
+        } else {
+            Ok(format!("{}", r.status()))
+        }
+    });
+    step!(
+        rep,
+        "anonymous guess of a name without the random folder is 404",
+        {
+            let url = naming::public_url(&ctx.account.name, temp, "hello.txt");
+            let r = anon.get(&url).send().await.map_err(|e| e.to_string())?;
+            if r.status().as_u16() == 404 {
+                Ok("404".into())
+            } else {
+                Err(format!("{}", r.status()))
+            }
+        }
+    );
+
+    if let Some((blob, _, _, _)) = uploaded.iter().find(|u| u.2 == Tier::Cool).cloned() {
+        step!(rep, "change tier Cool -> Hot", {
+            storage
+                .set_tier(temp, &blob, Tier::Hot)
+                .await
+                .map_err(|e| e.0)?;
+            let list = storage.list(temp).await.map_err(|e| e.0)?;
+            match list.iter().find(|e| e.name == blob).map(|e| e.tier) {
+                Some(BlobTier::Online(Tier::Hot)) => Ok("now Hot".into()),
+                other => Err(format!("tier {other:?}")),
+            }
+        });
+    }
+
+    if let Some((blob, hash, _, _)) = uploaded.iter().find(|u| u.3.ends_with("big.bin")).cloned() {
+        step!(rep, "download big.bin", {
+            let dest = ctx.dir.join("big.download");
+            let n = storage
+                .download(temp, &blob, &dest)
+                .await
+                .map_err(|e| e.0)?;
+            let got = sha(&std::fs::read(&dest).map_err(|e| format!("{}: {e}", dest.display()))?);
+            let leftovers = std::fs::read_dir(ctx.dir)
+                .map_err(|e| e.to_string())?
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".blobdrop-part"))
+                .count();
+            if got != hash {
+                Err("sha256 differs".into())
+            } else if leftovers > 0 {
+                Err(format!("{leftovers} temporary files left"))
+            } else {
+                Ok(format!("{n} bytes, sha256 matches, no temporary file left"))
+            }
+        });
+        step!(rep, "cancel mid-upload publishes nothing", {
+            let token = CancellationToken::new();
+            let path = ctx.dir.join("big.bin");
+            match upload(&storage, temp, &path, Tier::Hot, 4, 1, Some(token)).await {
+                Err(UploadError::Cancelled) => {}
+                other => return Err(format!("expected Cancelled, got {other:?}")),
+            }
+            let list = storage.list(temp).await.map_err(|e| e.0)?;
+            if list.len() == uploaded.len() {
+                Ok("no new blob".into())
+            } else {
+                Err(format!("{} blobs listed", list.len()))
+            }
+        });
+    }
+
+    if let Some((blob, ..)) = uploaded.first().cloned() {
+        step!(rep, "a commit never replaces an existing blob", {
+            // Same blob name as an existing upload: the conditional commit must refuse it.
+            let (path, ..) = ctx.files.get(1).ok_or("no second test file")?;
+            let name = file_name(path);
+            let job = UploadJob {
+                path: path.clone(),
+                block_size: 8 * MIB,
+                parallel: 1,
+                commit: CommitOptions {
+                    tier: Tier::Hot,
+                    content_type: naming::content_type(&name),
+                    content_disposition: None,
+                },
+            };
+            let sink = Arc::new(storage.sink(temp, &blob));
+            match upload_file(sink, job, CancellationToken::new(), |_| {}).await {
+                Err(UploadError::Exists) => Ok("409 BlobAlreadyExists -> Exists".into()),
+                other => Err(format!("expected Exists, got {other:?}")),
+            }
+        });
+    }
+
+    step!(rep, "delete every test blob", {
+        for (blob, ..) in &uploaded {
+            storage.delete(temp, blob).await.map_err(|e| e.0)?;
+        }
+        let list = storage.list(temp).await.map_err(|e| e.0)?;
+        if list.is_empty() {
+            Ok("container empty".into())
+        } else {
+            Err(format!("{} left", list.len()))
+        }
+    });
+    if let Some((blob, ..)) = uploaded.first() {
+        let link = naming::public_url(&ctx.account.name, temp, blob);
+        step!(rep, "deleted link is 404", {
+            let s = anon
+                .get(&link)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?
+                .status();
+            if s.as_u16() == 404 {
+                Ok("404".into())
+            } else {
+                Err(format!("{s}"))
+            }
+        });
+    }
+}
+
 fn finish(rep: &Report) {
     let total = rep.lines.len();
     let summary = format!("\n{} of {total} checks passed", total - rep.failed);
     println!("{summary}");
-    let path = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-        .join(".cache/blobdrop/livetest.log");
-    let _ = std::fs::create_dir_all(path.parent().unwrap());
+    let dir = PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/blobdrop");
+    let path = dir.join("livetest.log");
+    let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(&path, rep.lines.join("\n") + &summary + "\n");
     println!("Report written to {}", path.display());
 }
