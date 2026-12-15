@@ -59,6 +59,11 @@ thread_local! {
     static OPEN: RefCell<Vec<P>> = const { RefCell::new(Vec::new()) };
 }
 
+/// The open Preferences dialog, if any.
+pub fn open_dialog() -> Option<adw::PreferencesDialog> {
+    OPEN.with(|o| o.borrow().last().and_then(|p| p.dialog.upgrade()))
+}
+
 /// Closes every open Preferences dialog (on sign-out).
 pub fn close_all() {
     let dialogs: Vec<adw::PreferencesDialog> = OPEN.with(|o| {
@@ -88,7 +93,54 @@ fn storage_row(title: &str) -> adw::ComboRow {
         // The chosen value shows in full under the title, as plain text.
         .use_subtitle(true)
         .use_markup(false)
+        .list_factory(&full_name_factory())
         .build()
+}
+
+/// List items with their whole name: the default ones cut it at 180 px ("Visual Studio
+/// Enterprise…"). The chosen item has the same check mark as the default.
+fn full_name_factory() -> gtk::SignalListItemFactory {
+    let f = gtk::SignalListItemFactory::new();
+    f.connect_setup(|_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let label = gtk::Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(40)
+            .build();
+        window::no_hyphens(&label);
+        let check = gtk::Image::from_icon_name("object-select-symbolic");
+        check.set_valign(gtk::Align::Center);
+        let b = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        b.append(&label);
+        b.append(&check);
+        item.set_child(Some(&b));
+        item.bind_property("selected", &check, "opacity")
+            .transform_to(|_, selected: bool| Some(if selected { 1.0f64 } else { 0.0 }))
+            .sync_create()
+            .build();
+    });
+    f.connect_bind(|_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let name = item
+            .item()
+            .and_downcast::<gtk::StringObject>()
+            .map(|s| s.string());
+        let label = item
+            .child()
+            .and_then(|b| b.first_child())
+            .and_downcast::<gtk::Label>();
+        if let (Some(name), Some(label)) = (name, label) {
+            label.set_text(&name);
+        }
+    });
+    f
 }
 
 fn check_row(title: &str) -> (adw::ActionRow, gtk::Image, gtk::Button) {
@@ -493,7 +545,7 @@ fn load_accounts(p: &P, sub: String) {
             Ok(accts) => {
                 let names: Vec<String> = accts
                     .iter()
-                    .map(|a| format!("{}  ({})", a.name, a.location))
+                    .map(|a| format!("{} ({})", a.name, a.location))
                     .collect();
                 let sel = accts
                     .iter()
@@ -619,7 +671,12 @@ fn load_failed(p: &P, stage: Stage, e: &ArmError) {
     );
     idle_checks(p, "Not checked: the storage settings couldn't load");
     if let Some(win) = p.win.upgrade() {
-        window::toast(&win, &e.to_string());
+        let what = match stage {
+            Stage::Subscriptions => "Couldn't load the list",
+            Stage::Accounts => "Accounts didn't load",
+            Stage::Containers => "Containers didn't load",
+        };
+        window::toast_error(&win, what, &e.to_string());
     }
 }
 
@@ -789,6 +846,31 @@ fn run_checks(p: &P, refresh_window: bool) {
     );
 }
 
+/// Sets a container to Blob access; its icon in the sidebar follows.
+fn set_blob(
+    win: std::rc::Weak<window::Inner>,
+    arm: std::sync::Arc<blobdrop_core::arm::Arm>,
+    id: String,
+    container: String,
+    after: impl FnOnce(Result<(), ArmError>, &'static str, &'static str) + 'static,
+) {
+    let (id2, c2) = (id.clone(), container.clone());
+    spawn(
+        async move {
+            arm.set_container_access(&id2, &c2, PublicAccess::Blob)
+                .await
+        },
+        move |r| {
+            if r.is_ok()
+                && let Some(win) = win.upgrade()
+            {
+                window::container_access_changed(&win, &id, &container, PublicAccess::Blob);
+            }
+            after(r, "Container set to Blob access", "Access change failed");
+        },
+    );
+}
+
 fn apply_fix(p: &P, i: usize) {
     let Some((_, arm, cfg)) = arm_and_cfg(p) else {
         return;
@@ -798,14 +880,14 @@ fn apply_fix(p: &P, i: usize) {
     };
     let acct = cfg.storage_account.clone().unwrap_or_default();
     let pw = Rc::downgrade(p);
-    let after = move |r: Result<(), ArmError>, ok: &'static str| {
+    let after = move |r: Result<(), ArmError>, ok: &'static str, failed: &'static str| {
         let Some(p) = pw.upgrade() else { return };
         let fixed = r.is_ok();
         if let Some(win) = p.win.upgrade() {
-            window::toast(
-                &win,
-                &r.map(|_| ok.to_string()).unwrap_or_else(|e| e.to_string()),
-            );
+            match r {
+                Ok(()) => window::toast(&win, ok),
+                Err(e) => window::toast_error(&win, failed, &e.to_string()),
+            }
         }
         // After a fix the window's banner may clear too.
         run_checks(&p, fixed);
@@ -830,7 +912,7 @@ fn apply_fix(p: &P, i: usize) {
                 let (arm, id, after) = (arm.clone(), id.clone(), after.clone());
                 spawn(
                     async move { arm.allow_public_access(&id).await },
-                    move |r| after(r, "Anonymous access allowed"),
+                    move |r| after(r, "Anonymous access allowed", "Couldn't allow access"),
                 );
             });
             present(&d);
@@ -839,19 +921,9 @@ fn apply_fix(p: &P, i: usize) {
             let Some(c) = cfg.upload_container.clone() else {
                 return;
             };
-            let set_blob =
-                move |arm: std::sync::Arc<blobdrop_core::arm::Arm>,
-                      id: String,
-                      c: String,
-                      after: Box<dyn Fn(Result<(), ArmError>, &'static str)>| {
-                    spawn(
-                        async move { arm.set_container_access(&id, &c, PublicAccess::Blob).await },
-                        move |r| after(r, "Container set to Blob access"),
-                    );
-                };
             if p.upload_access.get() == Some(PublicAccess::Container) {
                 // Already public, and listable: Blob only narrows it. Nothing to confirm.
-                return set_blob(arm, id, c, Box::new(after));
+                return set_blob(p.win.clone(), arm, id, c, after);
             }
             let d = adw::AlertDialog::new(
                 Some(&format!("Make {c} public?")),
@@ -863,14 +935,15 @@ fn apply_fix(p: &P, i: usize) {
             d.set_response_appearance("public", adw::ResponseAppearance::Destructive);
             d.set_default_response(Some("cancel"));
             d.set_close_response("cancel");
+            let w = p.win.clone();
             d.connect_response(Some("public"), move |_, _| {
-                set_blob(arm.clone(), id.clone(), c.clone(), Box::new(after.clone()));
+                set_blob(w.clone(), arm.clone(), id.clone(), c.clone(), after.clone());
             });
             present(&d);
         }
         _ => {
             spawn(async move { arm.grant_data_role(&id).await }, move |r| {
-                after(r, "Granted. It can take up to 10 minutes to apply")
+                after(r, "Granted: may take 10 minutes", "Couldn't grant the role")
             });
         }
     }

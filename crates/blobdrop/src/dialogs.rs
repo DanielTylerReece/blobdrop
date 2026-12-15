@@ -1,12 +1,13 @@
 //! Upload dialog (tier per file) and New Container.
 
-use crate::spawn;
 use crate::window::{self, Win};
+use crate::{fit_height, spawn};
 use adw::prelude::*;
 use blobdrop_core::arm::{ArmError, PublicAccess};
 use blobdrop_core::model::Tier;
-use blobdrop_core::naming;
+use blobdrop_core::{naming, status};
 use gtk::glib;
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -16,13 +17,46 @@ fn tier_index(t: Tier) -> u32 {
     Tier::ALL.iter().position(|x| *x == t).unwrap_or(0) as u32
 }
 
-fn tier_row(title: &str, subtitle: &str, selected: Tier) -> adw::ComboRow {
+fn tier_row(title: &str, subtitle: &str, model: &gtk::StringList, tier: Tier) -> adw::ComboRow {
     adw::ComboRow::builder()
         .title(glib::markup_escape_text(title))
         .subtitle(glib::markup_escape_text(subtitle))
-        .model(&gtk::StringList::new(&TIERS))
-        .selected(tier_index(selected))
+        .model(model)
+        .selected(tier_index(tier))
         .build()
+}
+
+/// Keeps the All Files row in step with the files' own rows. While they differ it shows
+/// "Mixed", a fourth item its list has only then. `syncing` marks the changes made here, so
+/// they are not taken for the user's.
+fn sync_all_files(
+    all: &adw::ComboRow,
+    model: &gtk::StringList,
+    rows: &[glib::WeakRef<adw::ComboRow>],
+    syncing: &Cell<bool>,
+) {
+    let tiers: Vec<Tier> = rows
+        .iter()
+        .filter_map(|r| r.upgrade())
+        .map(|r| Tier::ALL[(r.selected() as usize).min(2)])
+        .collect();
+    let mixed = TIERS.len() as u32;
+    syncing.set(true);
+    match status::common_tier(&tiers) {
+        Some(t) => {
+            all.set_selected(tier_index(t));
+            if model.n_items() > mixed {
+                model.splice(mixed, 1, &[]);
+            }
+        }
+        None => {
+            if model.n_items() == mixed {
+                model.append("Mixed");
+            }
+            all.set_selected(mixed);
+        }
+    }
+    syncing.set(false);
 }
 
 /// `files` carries sizes already read on a background thread.
@@ -49,7 +83,13 @@ pub fn upload(win: &Win, files: Vec<(PathBuf, u64)>, default: Tier, copy: bool) 
             "To {container} on {account}. Anyone with a file's link can download it."
         )))
         .build();
-    let all = tier_row("All Files", "Set one tier for every file", default);
+    let all_model = gtk::StringList::new(&TIERS);
+    let all = tier_row(
+        "All Files",
+        "Set one tier for every file",
+        &all_model,
+        default,
+    );
     group.add(&all);
     let mut total = 0u64;
     let rows: Vec<adw::ComboRow> = files
@@ -61,19 +101,54 @@ pub fn upload(win: &Win, files: Vec<(PathBuf, u64)>, default: Tier, copy: bool) 
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            tier_row(&name, &glib::format_size(size), default)
+            tier_row(
+                &name,
+                &glib::format_size(size),
+                &gtk::StringList::new(&TIERS),
+                default,
+            )
         })
         .collect();
     for r in &rows {
         group.add(r);
     }
     let weak_rows: Vec<glib::WeakRef<adw::ComboRow>> = rows.iter().map(|r| r.downgrade()).collect();
-    let wr = weak_rows.clone();
+    let syncing = Rc::new(Cell::new(false));
+    let (wr, sy, m) = (weak_rows.clone(), syncing.clone(), all_model.clone());
     all.connect_selected_notify(move |a| {
-        for r in wr.iter().filter_map(|r| r.upgrade()) {
-            r.set_selected(a.selected());
+        let i = a.selected();
+        if sy.get() || i >= TIERS.len() as u32 {
+            return;
         }
+        sy.set(true);
+        for r in wr.iter().filter_map(|r| r.upgrade()) {
+            r.set_selected(i);
+        }
+        sy.set(false);
+        // Later, not while this row is still changing its selection: drops "Mixed".
+        let (a, wr, sy, m) = (a.downgrade(), wr.clone(), sy.clone(), m.clone());
+        glib::idle_add_local_once(move || {
+            if let Some(a) = a.upgrade() {
+                sync_all_files(&a, &m, &wr, &sy);
+            }
+        });
     });
+    for r in &rows {
+        let (a, wr, sy, m) = (
+            all.downgrade(),
+            weak_rows.clone(),
+            syncing.clone(),
+            all_model.clone(),
+        );
+        r.connect_selected_notify(move |_| {
+            if sy.get() {
+                return;
+            }
+            if let Some(a) = a.upgrade() {
+                sync_all_files(&a, &m, &wr, &sy);
+            }
+        });
+    }
 
     let about = gtk::Label::new(None);
     about.set_markup(
@@ -101,17 +176,12 @@ pub fn upload(win: &Win, files: Vec<(PathBuf, u64)>, default: Tier, copy: bool) 
     body.append(&group);
     body.append(&about);
     body.append(&opts);
-    let scroll = gtk::ScrolledWindow::builder()
-        .child(&body)
-        .propagate_natural_height(true)
-        .max_content_height(600)
-        .build();
 
     let size = window_dim(&format!("{} in total", glib::format_size(total)));
     size.set_hexpand(true);
     size.set_xalign(0.0);
-    // Shrinks first, so the dialog fits a narrow (360 px) window.
-    size.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    // Wraps in a narrow (360 px) window, where the buttons leave little room.
+    size.set_wrap(true);
     let cancel = gtk::Button::with_label("Cancel");
     let go_label = if n == 1 {
         "Upload".to_string()
@@ -131,7 +201,7 @@ pub fn upload(win: &Win, files: Vec<(PathBuf, u64)>, default: Tier, copy: bool) 
 
     let tb = adw::ToolbarView::new();
     tb.add_top_bar(&adw::HeaderBar::new());
-    tb.set_content(Some(&scroll));
+    tb.set_content(Some(&fit_height::scrolled(&body)));
     tb.add_bottom_bar(&bottom);
     dialog.set_child(Some(&tb));
 
@@ -177,11 +247,15 @@ pub fn new_container(win: &Win) {
         (st.arm.clone(), st.cfg.clone())
     };
     let (Some(arm), Some(id)) = (arm, window::account_id(&cfg)) else {
-        return window::toast(win, "Choose a storage account in Preferences first");
+        return window::toast(win, "Choose a storage account first");
     };
     let account = cfg.storage_account.clone().unwrap_or_default();
     let d = adw::AlertDialog::new(Some("New Container"), None);
-    let name = adw::EntryRow::builder().title("Name").build();
+    // Enter creates, once the name is valid (the response is off until then).
+    let name = adw::EntryRow::builder()
+        .title("Name")
+        .activates_default(true)
+        .build();
     let public = adw::SwitchRow::builder()
         .title("Public Links")
         .subtitle("Files open from their link; nobody can list the container")
@@ -191,13 +265,32 @@ pub fn new_container(win: &Win) {
         .title("Use for Uploads")
         .active(true)
         .build();
-    let lb = gtk::ListBox::new();
-    lb.add_css_class("boxed-list");
-    lb.set_selection_mode(gtk::SelectionMode::None);
-    lb.append(&name);
-    lb.append(&public);
-    lb.append(&use_up);
-    d.set_extra_child(Some(&lb));
+    let list = |rows: &[&gtk::Widget]| {
+        let lb = gtk::ListBox::new();
+        lb.add_css_class("boxed-list");
+        lb.set_selection_mode(gtk::SelectionMode::None);
+        for r in rows {
+            lb.append(*r);
+        }
+        lb
+    };
+    // The naming rules, then what is wrong with the typed name. Always there, so the dialog
+    // does not change height while typing.
+    const RULES: &str = "3 to 63 lowercase letters, numbers and hyphens";
+    let hint = gtk::Label::new(Some(RULES));
+    hint.add_css_class("caption");
+    hint.add_css_class("dim-label");
+    hint.set_wrap(true);
+    hint.set_xalign(0.0);
+    hint.set_margin_start(12);
+    hint.set_margin_end(12);
+    let field = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    field.append(&list(&[name.upcast_ref()]));
+    field.append(&hint);
+    let extra = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    extra.append(&field);
+    extra.append(&list(&[public.upcast_ref(), use_up.upcast_ref()]));
+    d.set_extra_child(Some(&extra));
     d.add_responses(&[("cancel", "Cancel"), ("create", "Create")]);
     d.set_response_appearance("create", adw::ResponseAppearance::Suggested);
     d.set_response_enabled("create", false);
@@ -205,11 +298,23 @@ pub fn new_container(win: &Win) {
     d.set_close_response("cancel");
 
     let dw = d.downgrade();
+    let hint_w = hint.downgrade();
     name.connect_changed(move |e| {
-        let Some(d) = dw.upgrade() else { return };
-        let r = naming::validate_container_name(&e.text());
+        let (Some(d), Some(hint)) = (dw.upgrade(), hint_w.upgrade()) else {
+            return;
+        };
+        let text = e.text();
+        let r = naming::validate_container_name(&text);
         d.set_response_enabled("create", r.is_ok());
-        e.set_tooltip_text(r.err().map(|x| x.to_string()).as_deref());
+        let problem = r.err().filter(|_| !text.is_empty());
+        if problem.is_some() {
+            hint.remove_css_class("dim-label");
+            hint.add_css_class("error");
+        } else {
+            hint.remove_css_class("error");
+            hint.add_css_class("dim-label");
+        }
+        hint.set_text(&problem.map_or(RULES.to_string(), |p| p.to_string()));
     });
     let w = Rc::downgrade(win);
     d.connect_response(Some("create"), move |_, _| {
@@ -240,19 +345,21 @@ pub fn new_container(win: &Win) {
                 // The account may have changed while the request ran.
                 let same = window::account_id(&win.st.borrow().cfg).as_deref() == Some(id.as_str());
                 match r {
-                    Ok(false) => {
-                        window::toast(&win, &format!("A container named {n} already exists"))
-                    }
+                    Ok(false) => window::toast(&win, "That name is already taken"),
                     Ok(true) if same => {
                         if make_upload {
                             win.st.borrow_mut().cfg.upload_container = Some(n.clone());
                             window::save_cfg(&win);
                         }
-                        window::toast(&win, &format!("Created {n}"));
+                        eprintln!("blobdrop: created {n} on {account}");
+                        window::toast(&win, "Container created");
                         window::load(&win);
                     }
-                    Ok(true) => window::toast(&win, &format!("Created {n} on {account}")),
-                    Err(e) => window::toast(&win, &e.to_string()),
+                    Ok(true) => {
+                        eprintln!("blobdrop: created {n} on {account}");
+                        window::toast(&win, "Created in the previous account")
+                    }
+                    Err(e) => window::toast_error(&win, "Container not created", &e.to_string()),
                 }
             },
         );

@@ -13,6 +13,7 @@ use blobdrop_core::blocks::MIB;
 use blobdrop_core::config::Config;
 use blobdrop_core::model::Tier;
 use blobdrop_core::naming;
+use blobdrop_core::status::{self, Pause, ToastButton};
 use blobdrop_core::storage::{BlobEntry, BlobTier, Storage};
 use blobdrop_core::upload::{self, CommitOptions, UploadError, UploadJob};
 use gtk::{gdk, gio, glib};
@@ -21,7 +22,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
 /// The app's own client ID, set at build time (`BLOBDROP_CLIENT_ID`). Without it,
@@ -69,6 +70,15 @@ struct Job {
     batch: u64,
 }
 
+/// What happened to the container a transfer went to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Target {
+    Kept,
+    /// Being deleted: the link is no longer copied (the delete may still fail).
+    Deleting,
+    Deleted,
+}
+
 struct Transfer {
     id: u64,
     job: Job,
@@ -76,18 +86,70 @@ struct Transfer {
     container: String,
     link: String,
     status: Status,
+    /// Past the queue: it has the upload slot.
+    started: bool,
+    target: Target,
     token: CancellationToken,
     row: gtk::ListBoxRow,
     detail: gtk::Label,
     bar: gtk::ProgressBar,
+    button: RowButton,
+}
+
+impl Transfer {
+    /// Shows that the finished upload went with its container: no link to copy any more.
+    fn show_deleted(&self) {
+        self.detail
+            .set_text(&format!("Container {} was deleted", self.container));
+        self.detail.set_tooltip_text(None);
+        self.bar.set_visible(false);
+        self.button.button.set_visible(false);
+    }
+}
+
+/// The button of a transfer row. Its label is a stack of every label it can have, as wide
+/// as the widest, so all rows' buttons are the same width and their progress bars line up.
+#[derive(Clone)]
+struct RowButton {
     button: gtk::Button,
+    labels: gtk::Stack,
+}
+
+const CANCEL: &str = "Cancel";
+const FINISHING: &str = "Finishing…";
+const COPY_LINK: &str = "Copy Link";
+const RETRY: &str = "Retry";
+
+impl RowButton {
+    fn new() -> Self {
+        let labels = gtk::Stack::new();
+        for l in [CANCEL, FINISHING, COPY_LINK, RETRY] {
+            labels.add_named(&gtk::Label::new(Some(l)), Some(l));
+        }
+        let button = gtk::Button::builder()
+            .child(&labels)
+            .valign(gtk::Align::Center)
+            .build();
+        // What `Button::with_label` adds: the padding of a text button.
+        button.add_css_class("text-button");
+        let b = Self { button, labels };
+        b.set(CANCEL);
+        b
+    }
+
+    fn set(&self, label: &str) {
+        self.labels.set_visible_child_name(label);
+        self.button
+            .update_property(&[gtk::accessible::Property::Label(label)]);
+    }
 }
 
 /// Uploads started together: their links are copied together when the last one ends.
 struct Batch {
     left: usize,
     copy: bool,
-    links: Vec<String>,
+    /// The uploads that worked, in the order they finished.
+    done: Vec<u64>,
     failed: usize,
 }
 
@@ -109,6 +171,11 @@ pub struct State {
     pub containers: Vec<Container>,
     /// The storage account that `containers`, `current` and `files` belong to.
     account: Option<String>,
+    /// `containers` is the account's list (not just empty because it is still loading).
+    containers_loaded: bool,
+    /// Requests for the containers or the shown container's files are in flight.
+    loading_containers: bool,
+    loading_files: bool,
     current: Option<String>,
     files: Vec<BlobEntry>,
     selected: Option<String>,
@@ -119,8 +186,8 @@ pub struct State {
     next_batch: u64,
     /// Requests in flight that show the header spinner.
     busy: usize,
-    /// Plain text of the banner, when it is shown.
-    banner: Option<String>,
+    /// Why uploads are paused: the banner shows it while it is set.
+    paused: Option<Pause>,
     quitting: bool,
     /// The "Uploads Are Running" question while it is open, so a second close asks once.
     quit_ask: Option<glib::WeakRef<adw::AlertDialog>>,
@@ -130,6 +197,10 @@ pub struct State {
 
 pub struct Ui {
     pub win: adw::ApplicationWindow,
+    /// Toasts over the whole window: for the sign-in pages, and for the sidebar while it is
+    /// shown alone.
+    page_toasts: adw::ToastOverlay,
+    /// Toasts over the files and transfers, above the selection's action bar.
     toasts: adw::ToastOverlay,
     /// The toast shown last; a new one dismisses it (see `show_toast`).
     last_toast: RefCell<Option<adw::Toast>>,
@@ -150,7 +221,11 @@ pub struct Ui {
     containers: gtk::ListBox,
     footer: gtk::Label,
     title: gtk::Label,
+    /// The content's header bar; its title is the search entry.
+    header: adw::HeaderBar,
     search: gtk::SearchEntry,
+    upload_btn: gtk::Button,
+    upload_icon: gtk::Button,
     grid_btn: gtk::ToggleButton,
     list_btn: gtk::ToggleButton,
     views: gtk::Stack,
@@ -160,6 +235,8 @@ pub struct Ui {
     query: Rc<RefCell<String>>,
     selection: gtk::SingleSelection,
     transfers: gtk::ListBox,
+    /// Shown in place of the files or the transfers when there are none.
+    empty: adw::StatusPage,
     busy: gtk::Widget,
     banner: adw::Banner,
     actions: gtk::Revealer,
@@ -223,6 +300,13 @@ fn dim(text: &str) -> gtk::Label {
     l
 }
 
+/// Breaks long words without adding a hyphen that is not in them ("windo-ws").
+pub fn no_hyphens(label: &gtk::Label) {
+    let attrs = label.attributes().unwrap_or_default();
+    attrs.insert(gtk::pango::AttrInt::new_insert_hyphens(false));
+    label.set_attributes(Some(&attrs));
+}
+
 fn entry_of(obj: &glib::Object) -> Option<BlobEntry> {
     obj.downcast_ref::<glib::BoxedAnyObject>()
         .map(|b| b.borrow::<BlobEntry>().clone())
@@ -235,29 +319,58 @@ fn session_gone(text: &str) -> bool {
         .any(|e| text.contains(&e.to_string()))
 }
 
-/// Shows `text` (plain text, never markup). A toast is one line, so it shows the first line
-/// that says something; the whole text goes to stderr. An error saying the session is gone
-/// signs out instead, once: later replies from requests already in flight say the same and
-/// are dropped.
+/// Shows `text` (plain text, never markup) in a toast and on stderr. Toasts are one line and
+/// must fit a 360 px window: about 34 characters, 24 beside a button. Errors go to
+/// `toast_error`, which keeps the toast short and the error one click away.
 pub fn toast(win: &Win, text: &str) {
     eprintln!("blobdrop: {text}");
-    if session_gone(text) {
-        if win.st.borrow().auth.is_some() {
-            sign_out(win);
-            show_toast(win, adw::Toast::new("Your sign-in ended. Sign in again."));
-        }
+    if end_session(win, text) {
         return;
     }
-    let line = match auth::first_line(text) {
-        "" => text.trim(),
-        line => line,
-    };
-    show_toast(win, adw::Toast::new(&glib::markup_escape_text(line)));
+    show_toast(win, adw::Toast::new(&glib::markup_escape_text(text)));
+}
+
+/// Shows `what` (short, see `toast`) with a Details button that shows the whole `error`,
+/// which also goes to stderr.
+pub fn toast_error(win: &Win, what: &str, error: &str) {
+    eprintln!("blobdrop: {what}: {error}");
+    if end_session(win, error) {
+        return;
+    }
+    let t = adw::Toast::new(&glib::markup_escape_text(what));
+    let detail = auth::without_support_lines(error);
+    if !detail.is_empty() {
+        t.set_button_label(Some("Details"));
+        let w = Rc::downgrade(win);
+        let title = what.to_string();
+        t.connect_button_clicked(move |_| {
+            let Some(win) = upgrade(&w) else { return };
+            let d = adw::AlertDialog::new(Some(&title), Some(&detail));
+            d.add_response("close", "Close");
+            d.present(Some(&win.ui.win));
+        });
+    }
+    show_toast(win, t);
+}
+
+/// An error saying the session is gone signs out, once, and says so: later replies from
+/// requests already in flight say the same and are dropped. True when `text` was one.
+fn end_session(win: &Win, text: &str) -> bool {
+    if !session_gone(text) {
+        return false;
+    }
+    if win.st.borrow().auth.is_some() {
+        sign_out(win);
+        show_toast(win, adw::Toast::new("Your sign-in ended. Sign in again."));
+    }
+    true
 }
 
 /// Every toast goes through here. libadwaita shows one toast at a time and pauses a toast's
 /// timeout while the window is inactive, so a new toast could wait unseen behind an old one
 /// (Copy Link, the browser takes focus, back to an error): the newest replaces the last.
+/// It goes over the content while that is shown, so it never covers the action bar, and into
+/// Preferences while that is open over it.
 fn show_toast(win: &Win, t: adw::Toast) {
     let w = Rc::downgrade(win);
     t.connect_dismissed(move |t| {
@@ -272,7 +385,15 @@ fn show_toast(win: &Win, t: adw::Toast) {
     if let Some(old) = old {
         old.dismiss();
     }
-    win.ui.toasts.add_toast(t);
+    let ui = &win.ui;
+    let main = ui.root.visible_child_name().as_deref() == Some("main");
+    if main && let Some(d) = prefs::open_dialog() {
+        d.add_toast(t);
+    } else if main && (!ui.split.is_collapsed() || ui.split.shows_content()) {
+        ui.toasts.add_toast(t);
+    } else {
+        ui.page_toasts.add_toast(t);
+    }
 }
 
 /// Empties the paste row and resets its "changed since apply" state, which
@@ -330,13 +451,26 @@ pub fn open_uri(win: &Win, url: &str) {
     let u = url.to_string();
     gtk::UriLauncher::new(url).launch(Some(&win.ui.win), gio::Cancellable::NONE, move |r| {
         let Err(e) = r else { return };
-        eprintln!("blobdrop: UriLauncher failed: {e}");
-        if let Err(e) = gio::AppInfo::launch_default_for_uri(&u, gio::AppLaunchContext::NONE)
-            && let Some(win) = upgrade(&w)
-        {
-            win.ui.win.clipboard().set_text(&u);
-            toast(&win, &format!("Couldn't open a browser ({e}). The link is on the clipboard: paste it into one."));
+        // Dismissed at a "which app" question: opening another way would override the answer.
+        if e.matches(gtk::DialogError::Dismissed) || e.matches(gtk::DialogError::Cancelled) {
+            return;
         }
+        eprintln!("blobdrop: UriLauncher failed: {e}");
+        let context = gdk::Display::default().map(|d| d.app_launch_context());
+        let uri = u.clone();
+        gio::AppInfo::launch_default_for_uri_async(
+            &uri,
+            context.as_ref(),
+            gio::Cancellable::NONE,
+            move |r| {
+                let Err(e) = r else { return };
+                eprintln!("blobdrop: no browser could be started: {e}");
+                if let Some(win) = upgrade(&w) {
+                    win.ui.win.clipboard().set_text(&u);
+                    toast(&win, "No browser opened: link copied");
+                }
+            },
+        );
     });
 }
 
@@ -356,6 +490,9 @@ pub fn open(app: &adw::Application) {
             containers: Vec::new(),
             account: None,
             current: None,
+            containers_loaded: false,
+            loading_containers: false,
+            loading_files: false,
             files: Vec::new(),
             selected: None,
             view: View::Files,
@@ -364,7 +501,7 @@ pub fn open(app: &adw::Application) {
             batches: HashMap::new(),
             next_batch: 0,
             busy: 0,
-            banner: None,
+            paused: None,
             quitting: false,
             quit_ask: None,
             signin: None,
@@ -389,14 +526,14 @@ pub fn open(app: &adw::Application) {
     glib::spawn_future_local(async move {
         while let Ok(e) = errors.recv().await {
             match upgrade(&w) {
-                Some(win) => toast(&win, &format!("Couldn't save settings: {e}")),
+                Some(win) => toast_error(&win, "Couldn't save settings", &e),
                 None => return,
             }
         }
     });
     win.ui.win.present();
     if let Some(e) = cfg_error {
-        toast(&win, &format!("Settings file ignored: {e}"));
+        toast_error(&win, "Settings file ignored", &e);
     }
     start(&win);
 }
@@ -422,6 +559,7 @@ fn grid_factory() -> gtk::SignalListItemFactory {
         name.set_ellipsize(gtk::pango::EllipsizeMode::End);
         name.set_justify(gtk::Justification::Center);
         name.set_max_width_chars(18);
+        no_hyphens(&name);
         let meta = dim("");
         tile.append(&icon);
         tile.append(&name);
@@ -563,6 +701,7 @@ fn build(app: &adw::Application) -> Ui {
         .build();
     // With breakpoints the window has no minimum size of its own.
     win.set_size_request(MIN_WIDTH, MIN_HEIGHT);
+    let page_toasts = adw::ToastOverlay::new();
     let toasts = adw::ToastOverlay::new();
     // Each page is only as wide as it needs to be, not as wide as the widest.
     let root = gtk::Stack::builder()
@@ -616,6 +755,7 @@ fn build(app: &adw::Application) -> Ui {
     wait_text.set_wrap(true);
     wait_text.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     wait_text.set_justify(gtk::Justification::Center);
+    no_hyphens(&wait_text);
     let again = gtk::Button::builder()
         .label("Open Browser Again")
         .action_name("win.signin-open")
@@ -827,9 +967,8 @@ fn build(app: &adw::Application) -> Ui {
         .min_columns(1)
         .max_columns(10)
         .build();
-    grid.set_margin_top(12);
-    grid.set_margin_start(12);
-    grid.set_margin_end(12);
+    // Spacing inside the view (`CSS` in main.rs), so its background reaches the edges.
+    grid.add_css_class("files");
     let listv = gtk::ListView::builder()
         .model(&selection)
         .factory(&list_factory())
@@ -862,11 +1001,16 @@ fn build(app: &adw::Application) -> Ui {
         views.add_named(&sc, Some(name));
     }
 
+    // "name selected": only the name is cut, in its middle, so its extension stays.
     let sel_label = gtk::Label::new(None);
     sel_label.add_css_class("heading");
     sel_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-    sel_label.set_hexpand(true);
-    sel_label.set_xalign(0.0);
+    let sel_suffix = gtk::Label::new(Some("selected"));
+    sel_suffix.add_css_class("heading");
+    let sel_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    sel_box.set_hexpand(true);
+    sel_box.append(&sel_label);
+    sel_box.append(&sel_suffix);
     let download = gtk::Button::builder()
         .label("Download…")
         .action_name("win.download")
@@ -875,15 +1019,14 @@ fn build(app: &adw::Application) -> Ui {
     let tier_btn = gtk::MenuButton::builder().label("Tier").build();
     // Ellipsizes rather than overflowing if a large font still does not fit.
     tier_btn.set_can_shrink(true);
-    let tier_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    // Radio items of `win.set-tier`: its state marks the selected file's tier.
+    let tier_menu = gio::Menu::new();
     for t in Tier::ALL {
-        let b = gtk::Button::with_label(t.as_str());
-        b.add_css_class("flat");
-        b.set_action_name(Some("win.set-tier"));
-        b.set_action_target_value(Some(&t.as_str().to_variant()));
-        tier_box.append(&b);
+        let item = gio::MenuItem::new(Some(t.as_str()), None);
+        item.set_action_and_target_value(Some("win.set-tier"), Some(&t.as_str().to_variant()));
+        tier_menu.append_item(&item);
     }
-    tier_btn.set_popover(Some(&gtk::Popover::builder().child(&tier_box).build()));
+    tier_btn.set_menu_model(Some(&tier_menu));
     let delete = gtk::Button::builder()
         .label("Delete")
         .action_name("win.delete")
@@ -904,7 +1047,7 @@ fn build(app: &adw::Application) -> Ui {
     bar.set_margin_start(16);
     bar.set_margin_end(12);
     for w in [
-        sel_label.upcast_ref::<gtk::Widget>(),
+        sel_box.upcast_ref::<gtk::Widget>(),
         download.upcast_ref(),
         download_icon.upcast_ref(),
         tier_btn.upcast_ref(),
@@ -920,12 +1063,16 @@ fn build(app: &adw::Application) -> Ui {
         .transition_type(gtk::RevealerTransitionType::SlideUp)
         .build();
     let banner = adw::Banner::new("");
+    // Plain text: the reason can hold names and error texts.
+    banner.set_use_markup(false);
     banner.set_button_label(Some("Preferences"));
     banner.set_action_name(Some("win.preferences"));
     let content_tb = adw::ToolbarView::new();
     content_tb.add_top_bar(&head);
     content_tb.add_top_bar(&banner);
-    content_tb.set_content(Some(&views));
+    // The toasts sit over the content, above the action bar (a bottom bar).
+    toasts.set_child(Some(&views));
+    content_tb.set_content(Some(&toasts));
     content_tb.add_bottom_bar(&actions);
 
     let split = adw::NavigationSplitView::new();
@@ -936,8 +1083,8 @@ fn build(app: &adw::Application) -> Ui {
     split.set_show_content(true);
     root.add_named(&split, Some("main"));
 
-    toasts.set_child(Some(&root));
-    win.set_content(Some(&toasts));
+    page_toasts.set_child(Some(&root));
+    win.set_content(Some(&page_toasts));
 
     // Only one breakpoint applies at a time (the last that matches), so each narrower one
     // repeats the wider ones' setters.
@@ -962,11 +1109,14 @@ fn build(app: &adw::Application) -> Ui {
         set(&setup_stack, "width-request", (-1i32).to_value()),
     ]);
     let mut tiny = narrow.clone();
-    tiny.push(set(
-        &wait_buttons,
-        "orientation",
-        gtk::Orientation::Vertical.to_value(),
-    ));
+    tiny.extend([
+        set(
+            &wait_buttons,
+            "orientation",
+            gtk::Orientation::Vertical.to_value(),
+        ),
+        set(&sel_suffix, "visible", false.to_value()),
+    ]);
     for (condition, setters) in [(MEDIUM, &medium), (NARROW, &narrow), (TINY, &tiny)] {
         let condition =
             adw::BreakpointCondition::parse(condition).expect("valid breakpoint condition");
@@ -980,6 +1130,7 @@ fn build(app: &adw::Application) -> Ui {
         counts.try_into().expect("three counts");
     Ui {
         win,
+        page_toasts,
         toasts,
         last_toast: RefCell::new(None),
         root,
@@ -999,7 +1150,10 @@ fn build(app: &adw::Application) -> Ui {
         containers,
         footer,
         title,
+        header: head,
         search,
+        upload_btn,
+        upload_icon,
         grid_btn,
         list_btn,
         views,
@@ -1009,6 +1163,7 @@ fn build(app: &adw::Application) -> Ui {
         query,
         selection,
         transfers,
+        empty,
         busy,
         banner,
         actions,
@@ -1057,13 +1212,31 @@ fn connect(win: &Win) {
             }
         },
     );
-    action(win, "set-tier", Some(glib::VariantTy::STRING), |w, v| {
+    // Its state is the selected file's tier (see `show_selection`), which marks that tier in
+    // the menu. Choosing a tier does not change the state: the file's tier does, once the
+    // new listing arrives.
+    let set_tier = gio::SimpleAction::new_stateful(
+        "set-tier",
+        Some(glib::VariantTy::STRING),
+        &"".to_variant(),
+    );
+    let w = Rc::downgrade(win);
+    set_tier.connect_activate(move |a, v| {
+        let Some(win) = upgrade(&w) else { return };
         let tier = v
             .and_then(|v| v.str())
             .and_then(|s| Tier::ALL.into_iter().find(|t| t.as_str() == s));
-        if let Some(t) = tier {
-            set_tier_selected(w, t);
+        let Some(tier) = tier else { return };
+        if a.state().as_ref().and_then(|s| s.str()) == Some(tier.as_str()) {
+            win.ui.tier_btn.popdown();
+            return;
         }
+        set_tier_selected(&win, tier);
+    });
+    win.ui.win.add_action(&set_tier);
+    action(win, "show-failed", None, |w, _| {
+        w.ui.split.set_show_content(true);
+        set_view(w, View::Failed);
     });
     action(win, "signin-open", None, |w, _| {
         let url = w.st.borrow().signin.as_ref().map(|s| s.url.clone());
@@ -1082,6 +1255,10 @@ fn connect(win: &Win) {
     // Same path as the window's close button: running uploads ask first.
     action(win, "close", None, |w, _| w.ui.win.close());
     action(win, "search", None, |w, _| {
+        // The search filters the files, and its entry shows only there.
+        if w.st.borrow().view != View::Files {
+            set_view(w, View::Files);
+        }
         // Collapsed, the search entry is on the content page.
         w.ui.split.set_show_content(true);
         w.ui.search.grab_focus();
@@ -1155,24 +1332,25 @@ fn connect(win: &Win) {
             }
             // The address was this sign-in's reply, and it says why sign-in failed.
             Err(e @ AuthError::Denied { .. }) => refusal(&win, &e),
-            Err(e) => toast(&win, &format!("That address didn't work: {e}")),
+            Err(e) => toast_error(&win, "Address not accepted", &e.to_string()),
         }
     });
+    // The navigation list shows the view, the containers list the shown container; both
+    // always have their row highlighted (`sync_sidebar`), so a row is selected either by
+    // the user or by that.
     let w = Rc::downgrade(win);
     win.ui.nav.connect_row_selected(move |_, row| {
         let (Some(win), Some(row)) = (upgrade(&w), row) else {
             return;
         };
-        let i = row.index();
-        win.st.borrow_mut().view = match i {
+        let view = match row.index() {
             1 => View::Uploading,
             2 => View::Failed,
             _ => View::Files,
         };
-        if i == 0 {
-            win.ui.containers.unselect_all();
+        if win.st.borrow().view != view {
+            set_view(&win, view);
         }
-        render(&win);
     });
     // Collapsed, choosing in the sidebar shows the content (also for the row already
     // selected, which `row-selected` does not report).
@@ -1183,25 +1361,29 @@ fn connect(win: &Win) {
         }
     });
     let w = Rc::downgrade(win);
-    win.ui.containers.connect_row_activated(move |_, row| {
+    win.ui.containers.connect_row_selected(move |_, row| {
+        let (Some(win), Some(row)) = (upgrade(&w), row) else {
+            return;
+        };
+        let name = {
+            let st = win.st.borrow();
+            st.containers
+                .get(row.index() as usize)
+                .map(|c| c.name.clone())
+                .filter(|n| st.current.as_ref() != Some(n))
+        };
+        if let Some(n) = name {
+            show_container(&win, n);
+        }
+    });
+    let w = Rc::downgrade(win);
+    win.ui.containers.connect_row_activated(move |_, _| {
         let Some(win) = upgrade(&w) else { return };
         win.ui.split.set_show_content(true);
-        let name = win
-            .st
-            .borrow()
-            .containers
-            .get(row.index() as usize)
-            .map(|c| c.name.clone());
-        let Some(n) = name else { return };
-        {
-            let mut st = win.st.borrow_mut();
-            st.current = Some(n);
-            st.view = View::Files;
-            st.selected = None;
+        // The container already shown, clicked from Uploading or Failed.
+        if win.st.borrow().view != View::Files {
+            set_view(&win, View::Files);
         }
-        win.ui.nav.unselect_all();
-        set_files(&win, Vec::new());
-        refresh_files(&win);
     });
     let w = Rc::downgrade(win);
     win.ui.search.connect_search_changed(move |s| {
@@ -1210,6 +1392,8 @@ fn connect(win: &Win) {
         win.ui.filter.changed(gtk::FilterChange::Different);
         render(&win);
     });
+    // Escape in the search entry clears it.
+    win.ui.search.connect_stop_search(|s| s.set_text(""));
     let w = Rc::downgrade(win);
     win.ui.grid_btn.connect_toggled(move |_| {
         if let Some(win) = upgrade(&w) {
@@ -1223,7 +1407,7 @@ fn connect(win: &Win) {
         b.connect_clicked(move |_| {
             let Some(win) = upgrade(&w) else { return };
             if win.st.borrow().view != View::Files {
-                show_files(&win);
+                set_view(&win, View::Files);
             }
         });
     }
@@ -1243,8 +1427,7 @@ fn connect(win: &Win) {
             return false;
         };
         let paths: Vec<PathBuf> = list.files().iter().filter_map(|f| f.path()).collect();
-        offer_upload(&win, paths);
-        true
+        offer_upload(&win, paths)
     });
     win.ui.win.add_controller(drop);
 
@@ -1294,14 +1477,9 @@ fn connect(win: &Win) {
 }
 
 /// Actions that need a signed-in session, with their shortcuts: off while signed out.
+/// Uploading also needs a working upload container (`update_upload_action`).
 fn set_signed_in_actions(win: &Win, on: bool) {
-    for name in [
-        "upload",
-        "preferences",
-        "search",
-        "refresh",
-        "new-container",
-    ] {
+    for name in ["preferences", "search", "refresh", "new-container"] {
         if let Some(a) = win
             .ui
             .win
@@ -1311,6 +1489,38 @@ fn set_signed_in_actions(win: &Win, on: bool) {
             a.set_enabled(on);
         }
     }
+    update_upload_action(win);
+}
+
+/// Why an upload can't start now, if so (none of the checks' results while they run).
+fn upload_paused(win: &Win) -> Option<Pause> {
+    let st = win.st.borrow();
+    if st.storage.is_none() {
+        return Some(Pause::NoAccount);
+    }
+    if st.cfg.upload_container.is_none() {
+        return Some(Pause::NoUploadContainer);
+    }
+    st.paused.clone()
+}
+
+/// Upload is off while signed out or while uploads are paused, and then says why.
+fn update_upload_action(win: &Win) {
+    let signed_in = win.st.borrow().auth.is_some();
+    let paused = upload_paused(win);
+    if let Some(a) = win
+        .ui
+        .win
+        .lookup_action("upload")
+        .and_downcast::<gio::SimpleAction>()
+    {
+        a.set_enabled(signed_in && paused.is_none());
+    }
+    let why = paused.map(|p| p.banner());
+    win.ui.upload_btn.set_tooltip_text(why.as_deref());
+    win.ui
+        .upload_icon
+        .set_tooltip_text(Some(why.as_deref().unwrap_or("Upload")));
 }
 
 /// Closes every window through its close request, so running uploads still ask first.
@@ -1328,7 +1538,7 @@ fn refusal(win: &Win, e: &AuthError) {
     if let Some(detail) = e.detail() {
         eprintln!("blobdrop: sign-in refused: {detail}");
     }
-    toast(win, &e.to_string());
+    toast_error(win, "Sign-in failed", &e.to_string());
 }
 
 /// Restores the session from the keyring, or shows the first-run page.
@@ -1405,7 +1615,7 @@ fn sign_in(win: &Win) {
         if t.is_empty() || c.is_empty() {
             mark(&win.ui.tenant, t.is_empty());
             mark(&win.ui.client, c.is_empty());
-            toast(win, "Enter the tenant ID and client ID first");
+            toast(win, "Enter the tenant and client IDs");
             return;
         }
         // A typo would only show as an error page in the browser, which the app never sees.
@@ -1452,7 +1662,7 @@ fn sign_in(win: &Win) {
                 Ok(v) => v,
                 Err(e) => {
                     win.ui.signin.set_sensitive(true);
-                    return toast(&win, &format!("Couldn't start sign-in: {e}"));
+                    return toast_error(&win, "Couldn't start sign-in", &e.to_string());
                 }
             };
             let (code_tx, code_rx) = async_channel::bounded::<String>(4);
@@ -1510,13 +1720,11 @@ fn sign_in(win: &Win) {
                                 st.cfg.tenant_id = Some(auth.tenant());
                             }
                             save_cfg(&win);
-                            if !auth.remembers() {
-                                toast(
-                                    &win,
-                                    "The keyring is not available: sign-in will not be remembered",
-                                );
-                            }
+                            let remembers = auth.remembers();
                             connected(&win, auth);
+                            if !remembers {
+                                toast(&win, "No keyring: sign-in won't be kept");
+                            }
                             if win.st.borrow().cfg.storage_account.is_none() {
                                 prefs::open(&win);
                             }
@@ -1550,6 +1758,10 @@ pub fn sign_out(win: &Win) {
         }
         st.arm = None;
         st.storage = None;
+        st.paused = None;
+        st.containers_loaded = false;
+        st.loading_containers = false;
+        st.loading_files = false;
         st.containers.clear();
         st.account = None;
         st.current = None;
@@ -1558,6 +1770,7 @@ pub fn sign_out(win: &Win) {
     };
     set_files(win, Vec::new());
     render_containers(win);
+    show_banner(win, None);
     if let Some(a) = auth {
         spawn(async move { a.sign_out().await }, |_| {});
     }
@@ -1581,13 +1794,16 @@ pub fn load(win: &Win) {
             let mut st = win.st.borrow_mut();
             st.storage = None;
             st.containers.clear();
+            st.containers_loaded = false;
+            st.loading_containers = false;
+            st.loading_files = false;
             st.account = None;
             st.current = None;
             st.selected = None;
         }
         render_containers(win);
         set_files(win, Vec::new());
-        show_banner(win, Some("Choose a storage account in Preferences"));
+        show_banner(win, Some(Pause::NoAccount));
         return;
     };
     // Another account: nothing on screen belongs to it, even a container of the same name.
@@ -1597,6 +1813,7 @@ pub fn load(win: &Win) {
         if switched {
             st.account = Some(account.clone());
             st.containers.clear();
+            st.containers_loaded = false;
             st.current = None;
             st.selected = None;
         }
@@ -1614,19 +1831,23 @@ pub fn load(win: &Win) {
     win.ui.account_sub.set_text(&sub);
     match Storage::new(&account, auth) {
         Ok(s) => win.st.borrow_mut().storage = Some(Arc::new(s)),
-        Err(e) => return toast(win, &e.0),
+        Err(e) => return toast_error(win, "Couldn't open account", &e.0),
     }
+    update_upload_action(win);
     let w = Rc::downgrade(win);
     let id2 = id.clone();
     let arm2 = arm.clone();
     busy(win, true);
+    win.st.borrow_mut().loading_containers = true;
+    render(win);
     spawn(async move { arm2.containers(&id2).await }, move |r| {
         let Some(win) = upgrade(&w) else { return };
         busy(&win, false);
-        // Ignore a reply for an account that is no longer selected.
+        // Ignore a reply for an account that is no longer selected (its own load is running).
         if account_id(&win.st.borrow().cfg).as_deref() != Some(id.as_str()) {
             return;
         }
+        win.st.borrow_mut().loading_containers = false;
         match r {
             Ok(list) => {
                 let moved = {
@@ -1649,6 +1870,7 @@ pub fn load(win: &Win) {
                     }
                     st.current = next;
                     st.containers = list;
+                    st.containers_loaded = true;
                     moved
                 };
                 render_containers(&win);
@@ -1657,7 +1879,7 @@ pub fn load(win: &Win) {
                 }
                 refresh_files(&win);
             }
-            Err(e) => toast(&win, &e.to_string()),
+            Err(e) => toast_error(&win, "Containers didn't load", &e.to_string()),
         }
     });
     run_checks(win);
@@ -1687,48 +1909,26 @@ pub fn run_checks(win: &Win) {
             if account_id(&cfg).as_deref() != Some(id.as_str()) {
                 return;
             }
-            let problem = match (&accounts, &containers, &rights) {
-                (Err(e), _, _) => Some(format!("couldn't read the storage account ({e})")),
-                (_, Err(e), _) => Some(format!("couldn't read the containers ({e})")),
-                (_, _, Err(e)) => Some(format!("couldn't read your permissions ({e})")),
-                (Ok(a), Ok(cs), Ok(r)) => {
-                    if !a
-                        .iter()
-                        .any(|a| a.id.eq_ignore_ascii_case(&id) && a.allow_blob_public_access)
-                    {
-                        Some("anonymous access is off on this storage account".to_string())
-                    } else if let Some(up) = &cfg.upload_container {
-                        if !cs
-                            .iter()
-                            .any(|c| &c.name == up && c.public_access == PublicAccess::Blob)
-                        {
-                            Some(format!("{up} is not set to Blob access"))
-                        } else if !r.read_write_delete_blobs {
-                            Some("you don't have Storage Blob Data Contributor".to_string())
-                        } else {
-                            None
-                        }
-                    } else {
-                        Some("no upload container is chosen".to_string())
-                    }
-                }
-            };
-            show_banner(
-                &win,
-                problem
-                    .map(|p| format!("Uploads are paused: {p}"))
-                    .as_deref(),
+            let paused = status::check_setup(
+                &id,
+                cfg.upload_container.as_deref(),
+                &accounts,
+                &containers,
+                &rights,
             );
+            show_banner(&win, paused);
         },
     );
 }
 
-fn show_banner(win: &Win, text: Option<&str>) {
-    win.st.borrow_mut().banner = text.map(str::to_string);
-    win.ui
-        .banner
-        .set_title(&glib::markup_escape_text(text.unwrap_or("")));
+/// Shows why uploads are paused (or hides the banner) and turns Upload on or off with it.
+fn show_banner(win: &Win, paused: Option<Pause>) {
+    let text = paused.as_ref().map(|p| p.banner());
+    win.st.borrow_mut().paused = paused;
+    win.ui.banner.set_title(text.as_deref().unwrap_or(""));
     win.ui.banner.set_revealed(text.is_some());
+    update_upload_action(win);
+    render(win);
 }
 
 fn render_containers(win: &Win) {
@@ -1793,29 +1993,83 @@ fn render_containers(win: &Win) {
         row.add_controller(click);
         lb.append(&row);
     }
-    select_current_container(win);
+    sync_sidebar(win);
 }
 
-/// Highlights the shown container in the sidebar.
-fn select_current_container(win: &Win) {
-    let current = {
+/// Highlights the current view in the navigation list and the shown container in the
+/// containers list. Selecting a row reports it (`row-selected`); the handlers see that
+/// nothing changed.
+fn sync_sidebar(win: &Win) {
+    let (view, container) = {
         let st = win.st.borrow();
-        st.current
+        let container = st
+            .current
             .as_ref()
-            .and_then(|cur| st.containers.iter().position(|c| &c.name == cur))
+            .and_then(|cur| st.containers.iter().position(|c| &c.name == cur));
+        (st.view, container)
     };
-    if let Some(i) = current {
-        let lb = &win.ui.containers;
-        lb.select_row(lb.row_at_index(i as i32).as_ref());
+    let nav_row = match view {
+        View::Files => 0,
+        View::Uploading => 1,
+        View::Failed => 2,
+    };
+    for (list, row) in [
+        (&win.ui.nav, Some(nav_row)),
+        (&win.ui.containers, container.map(|i| i as i32)),
+    ] {
+        let selected = list.selected_row().map(|r| r.index());
+        if selected == row {
+            continue;
+        }
+        match row.and_then(|i| list.row_at_index(i)) {
+            Some(r) => list.select_row(Some(&r)),
+            None => list.unselect_all(),
+        }
     }
 }
 
-/// Back from Uploading or Failed to the files of the shown container.
-fn show_files(win: &Win) {
-    win.st.borrow_mut().view = View::Files;
-    win.ui.nav.unselect_all();
-    select_current_container(win);
+/// Shows the files, the uploads or the failed uploads.
+fn set_view(win: &Win, view: View) {
+    win.st.borrow_mut().view = view;
+    sync_sidebar(win);
     render(win);
+}
+
+/// Shows another container's files.
+fn show_container(win: &Win, name: String) {
+    {
+        let mut st = win.st.borrow_mut();
+        st.current = Some(name);
+        st.view = View::Files;
+        st.selected = None;
+    }
+    sync_sidebar(win);
+    set_files(win, Vec::new());
+    refresh_files(win);
+}
+
+/// A container's access level was changed in Preferences: its icon follows.
+pub fn container_access_changed(win: &Win, account_id_: &str, name: &str, access: PublicAccess) {
+    let same = account_id(&win.st.borrow().cfg).as_deref() == Some(account_id_);
+    let changed = {
+        let mut st = win.st.borrow_mut();
+        match st.containers.iter_mut().find(|c| c.name == name) {
+            Some(c) if same && c.public_access != access => {
+                c.public_access = access;
+                true
+            }
+            _ => false,
+        }
+    };
+    if changed {
+        render_containers(win);
+        // The selected file may have a working link now.
+        let entry = win.ui.selection.selected_item().as_ref().and_then(entry_of);
+        if entry.is_some() {
+            show_selection(win, entry);
+        }
+        render(win);
+    }
 }
 
 /// Replaces the listed files, keeping the selection when the same blob is still there.
@@ -1853,15 +2107,19 @@ fn refresh_files(win: &Win) {
         (st.storage.clone(), st.account.clone(), st.current.clone())
     };
     let (Some(storage), Some(container)) = (storage, current) else {
+        win.st.borrow_mut().loading_files = false;
         return set_files(win, Vec::new());
     };
     busy(win, true);
+    win.st.borrow_mut().loading_files = true;
+    render(win);
     let w = Rc::downgrade(win);
     let c2 = container.clone();
     spawn(async move { storage.list(&c2).await }, move |r| {
         let Some(win) = upgrade(&w) else { return };
         busy(&win, false);
-        // Ignore a listing for a container (or an account) that is no longer shown.
+        // Ignore a listing for a container (or an account) that is no longer shown (the
+        // listing of the one shown is running).
         let stale = {
             let st = win.st.borrow();
             st.current.as_deref() != Some(container.as_str()) || st.account != account
@@ -1869,6 +2127,7 @@ fn refresh_files(win: &Win) {
         if stale {
             return;
         }
+        win.st.borrow_mut().loading_files = false;
         match r {
             Ok(mut files) => {
                 files.sort_by_key(|f| std::cmp::Reverse(f.last_modified));
@@ -1876,12 +2135,9 @@ fn refresh_files(win: &Win) {
             }
             Err(e) => {
                 if e.is_missing_role() {
-                    show_banner(
-                        &win,
-                        Some("Uploads are paused: you don't have Storage Blob Data Contributor"),
-                    );
+                    show_banner(&win, Some(Pause::NoDataRole));
                 } else {
-                    toast(&win, &e.0);
+                    toast_error(&win, "Couldn't list files", &e.0);
                 }
                 set_files(&win, Vec::new());
             }
@@ -1922,23 +2178,54 @@ fn render(win: &Win) {
         Some(c) => format!("{} in {c}", glib::format_size(total)),
         None => String::new(),
     });
+    // Only the files can be searched (Ctrl+F switches to them).
+    ui.header.set_show_title(st.view == View::Files);
+    let show_empty = |e: status::Empty| {
+        ui.empty
+            .set_icon_name((!e.icon.is_empty()).then_some(e.icon));
+        ui.empty.set_title(e.title);
+        let description = glib::markup_escape_text(&e.description);
+        ui.empty
+            .set_description((!e.description.is_empty()).then_some(description.as_str()));
+    };
     if st.view != View::Files {
         let failed = st.view == View::Failed;
         ui.title
             .set_text(if failed { "Failed" } else { "Uploading" });
+        let mut any = false;
         for t in &st.transfers {
-            t.row.set_visible((t.status == Status::Failed) == failed);
+            let shown = (t.status == Status::Failed) == failed;
+            t.row.set_visible(shown);
+            any |= shown;
         }
         drop(st);
-        ui.views.set_visible_child_name("transfers");
+        if !any {
+            show_empty(status::transfers_empty(failed));
+        }
+        ui.views
+            .set_visible_child_name(if any { "transfers" } else { "empty" });
         ui.actions.set_reveal_child(false);
         return;
     }
     ui.title
         .set_text(st.current.as_deref().unwrap_or("All Files"));
     let has_selection = st.selected.is_some();
+    let no_files = ui.filtered.n_items() == 0;
+    if no_files {
+        let query = ui.search.text();
+        show_empty(status::files_empty(&status::FilesPage {
+            query: &query,
+            has_files: !st.files.is_empty(),
+            loading: st.loading_containers || st.loading_files,
+            account_chosen: st.storage.is_some(),
+            containers_known: st.containers_loaded,
+            current: st.current.as_deref(),
+            upload: st.cfg.upload_container.as_deref(),
+            paused: st.paused.is_some(),
+        }));
+    }
     drop(st);
-    let page = if ui.filtered.n_items() == 0 {
+    let page = if no_files {
         "empty"
     } else if ui.grid_btn.is_active() {
         "grid"
@@ -1959,12 +2246,20 @@ fn show_selection(win: &Win, entry: Option<BlobEntry>) {
             .is_some_and(|c| c.public_access != PublicAccess::None)
     };
     let ui = &win.ui;
+    // Marks the file's tier in the Tier menu (none for an archived file).
+    let tier = entry.as_ref().map_or("", |e| tier_text(e.tier));
+    if let Some(a) = ui
+        .win
+        .lookup_action("set-tier")
+        .and_downcast::<gio::SimpleAction>()
+    {
+        a.set_state(&tier.to_variant());
+    }
     match entry {
         Some(e) => {
-            ui.sel_label
-                .set_text(&format!("{} selected", display_name(&e.name)));
-            ui.tier_btn
-                .set_label(&format!("Tier: {}", tier_text(e.tier)));
+            ui.sel_label.set_text(display_name(&e.name));
+            ui.sel_label.set_tooltip_text(Some(&e.name));
+            ui.tier_btn.set_label(&format!("Tier: {tier}"));
             let linkable = public && e.tier != BlobTier::Archive;
             const NO_LINK: &str = "Private container or archived file: no public link";
             ui.copy_btn.set_sensitive(linkable);
@@ -2017,7 +2312,7 @@ fn download_selected(win: &Win) {
             return;
         };
         let Some(dest) = file.path() else {
-            return toast(&win, "Only local folders can be downloaded to");
+            return toast(&win, "Choose a local folder");
         };
         busy(&win, true);
         let w = Rc::downgrade(&win);
@@ -2026,11 +2321,10 @@ fn download_selected(win: &Win) {
             move |r| {
                 let Some(win) = upgrade(&w) else { return };
                 busy(&win, false);
-                toast(
-                    &win,
-                    &r.map(|n| format!("Downloaded {}", glib::format_size(n)))
-                        .unwrap_or_else(|e| e.0),
-                );
+                match r {
+                    Ok(n) => toast(&win, &format!("Downloaded {}", glib::format_size(n))),
+                    Err(e) => toast_error(&win, "Download failed", &e.0),
+                }
             },
         );
     });
@@ -2056,7 +2350,7 @@ fn set_tier_selected(win: &Win, tier: Tier) {
                     toast(&win, &format!("Tier set to {}", tier.as_str()));
                     refresh_files(&win);
                 }
-                Err(e) => toast(&win, &e.0),
+                Err(e) => toast_error(&win, "Tier change failed", &e.0),
             }
         },
     );
@@ -2097,7 +2391,7 @@ fn delete_selected(win: &Win) {
                         toast(&win, "Deleted");
                         refresh_files(&win);
                     }
-                    Err(e) => toast(&win, &e.0),
+                    Err(e) => toast_error(&win, "Delete failed", &e.0),
                 }
             },
         );
@@ -2106,6 +2400,9 @@ fn delete_selected(win: &Win) {
 }
 
 fn pick_files(win: &Win) {
+    if refuse_upload(win) {
+        return;
+    }
     let dialog = gtk::FileDialog::builder().title("Upload Files").build();
     let w = Rc::downgrade(win);
     dialog.open_multiple(Some(&win.ui.win), gio::Cancellable::NONE, move |r| {
@@ -2120,48 +2417,57 @@ fn pick_files(win: &Win) {
     });
 }
 
-/// Dropped or picked files: sizes are read in the background, then the tier dialog
-/// (if set) and the uploads.
-fn offer_upload(win: &Win, paths: Vec<PathBuf>) {
-    if paths.is_empty() {
-        return;
+/// When uploads can't start now, says why and returns true. The banner with the full
+/// reason is on the content page, so that is shown too.
+fn refuse_upload(win: &Win) -> bool {
+    if win.st.borrow().auth.is_none() {
+        toast(win, "Sign in first");
+        return true;
     }
-    let (ready, ask, tier, copy) = {
-        let st = win.st.borrow();
-        (
-            st.storage.is_some() && st.cfg.upload_container.is_some(),
-            st.cfg.ask_tier,
-            st.cfg.default_tier,
-            st.cfg.copy_link,
-        )
+    let Some(why) = upload_paused(win) else {
+        return false;
     };
-    if !ready {
-        return toast(
-            win,
-            "Choose a storage account and upload container in Preferences",
-        );
+    win.ui.split.set_show_content(true);
+    toast(win, why.toast());
+    true
+}
+
+/// Dropped or picked files: sizes are read in the background, then the tier dialog
+/// (if set) and the uploads. False when uploads can't start now (and the window says why).
+fn offer_upload(win: &Win, paths: Vec<PathBuf>) -> bool {
+    if refuse_upload(win) {
+        return false;
     }
-    let banner = win.st.borrow().banner.clone();
-    if let Some(text) = banner {
-        return toast(win, &text);
+    if paths.is_empty() {
+        return true;
     }
+    let (ask, tier, copy) = {
+        let st = win.st.borrow();
+        (st.cfg.ask_tier, st.cfg.default_tier, st.cfg.copy_link)
+    };
     let w = Rc::downgrade(win);
     spawn(
         async move {
             let mut files = Vec::new();
             let mut skipped = 0;
             for p in paths {
-                match tokio::fs::metadata(&p).await {
-                    Ok(m) if m.is_file() => files.push((p, m.len())),
-                    _ => skipped += 1,
-                }
+                let why = match tokio::fs::metadata(&p).await {
+                    Ok(m) if m.is_file() => {
+                        files.push((p, m.len()));
+                        continue;
+                    }
+                    Ok(_) => "not a file".to_string(),
+                    Err(e) => e.to_string(),
+                };
+                eprintln!("blobdrop: skipped {}: {why}", p.display());
+                skipped += 1;
             }
             (files, skipped)
         },
         move |(files, skipped): (Vec<(PathBuf, u64)>, usize)| {
             let Some(win) = upgrade(&w) else { return };
             if skipped > 0 {
-                toast(&win, "Folders and unreadable items were skipped");
+                toast(&win, &status::skipped_toast(skipped));
             }
             if files.is_empty() {
                 return;
@@ -2177,6 +2483,7 @@ fn offer_upload(win: &Win, paths: Vec<PathBuf>) {
             }
         },
     );
+    true
 }
 
 /// A name for `base` in the upload container that is not known to be taken: not in its
@@ -2205,7 +2512,7 @@ fn new_batch(st: &mut State, files: usize, copy: bool) -> u64 {
         Batch {
             left: files,
             copy,
-            links: Vec::new(),
+            done: Vec::new(),
             failed: 0,
         },
     );
@@ -2213,6 +2520,13 @@ fn new_batch(st: &mut State, files: usize, copy: bool) -> u64 {
 }
 
 pub fn start_uploads(win: &Win, items: Vec<(PathBuf, u64, Tier)>, copy: bool) {
+    // Checked before too, but the tier dialog may have been open for a while.
+    if refuse_upload(win) {
+        return;
+    }
+    // Collapsed, the uploads show even when they were dropped on the sidebar.
+    win.ui.split.set_show_content(true);
+    set_view(win, View::Uploading);
     let batch = new_batch(&mut win.st.borrow_mut(), items.len(), copy);
     for (path, size, tier) in items {
         let file_name = path
@@ -2244,24 +2558,21 @@ pub fn start_uploads(win: &Win, items: Vec<(PathBuf, u64, Tier)>, copy: bool) {
         };
         start_one(win, job);
     }
-    win.ui.nav.select_row(win.ui.nav.row_at_index(1).as_ref());
-    // Collapsed, the uploads show even when they were dropped on the sidebar.
-    win.ui.split.set_show_content(true);
 }
 
+/// Adds a row for `job` and queues it for the upload slot.
 fn start_one(win: &Win, job: Job) {
     let (storage, cfg) = {
         let st = win.st.borrow();
         (st.storage.clone(), st.cfg.clone())
     };
-    let (Some(storage), Some(account), Some(container)) = (
+    let target = match (
         storage,
         cfg.storage_account.clone(),
         cfg.upload_container.clone(),
-    ) else {
-        // Nowhere to upload to: this file ends its part of the batch as failed.
-        settle(win, job.batch, None, true);
-        return;
+    ) {
+        (Some(s), Some(a), Some(c)) => Some((s, a, c)),
+        _ => None,
     };
     let name = display_name(&job.blob).to_string();
     let (size, tier) = (job.size, job.tier);
@@ -2287,18 +2598,17 @@ fn start_one(win: &Win, job: Job) {
     // A long error must not widen the window; the whole text is in the tooltip.
     detail.set_ellipsize(gtk::pango::EllipsizeMode::End);
     let bar = gtk::ProgressBar::new();
-    // Adwaita gives progress bars a 150 px minimum; see `TRANSFER_CSS` in main.rs.
+    // Adwaita gives progress bars a 150 px minimum; see `CSS` in main.rs.
     bar.add_css_class("transfer");
     text.append(&title);
     text.append(&detail);
     text.append(&bar);
-    let button = gtk::Button::with_label("Cancel");
-    button.set_valign(gtk::Align::Center);
+    let button = RowButton::new();
     let icon = gtk::Image::from_gicon(&icon_for(&name));
     icon.set_pixel_size(32);
     b.append(&icon);
     b.append(&text);
-    b.append(&button);
+    b.append(&button.button);
     row.set_child(Some(&b));
     win.ui.transfers.prepend(&row);
 
@@ -2315,18 +2625,28 @@ fn start_one(win: &Win, job: Job) {
                 .then(|| naming::attachment_disposition(&name)),
         },
     };
-    let sink = Arc::new(storage.sink(&container, &job.blob));
+    let (account, container, link, sink) = match &target {
+        Some((s, a, c)) => (
+            a.clone(),
+            c.clone(),
+            naming::public_url(a, c, &job.blob),
+            Some(s.sink(c, &job.blob)),
+        ),
+        None => Default::default(),
+    };
     let id = {
         let mut st = win.st.borrow_mut();
         st.next_id += 1;
         let id = st.next_id;
         st.transfers.push(Transfer {
             id,
-            link: naming::public_url(&account, &container, &job.blob),
+            link,
             job,
             account,
             container,
             status: Status::Running,
+            started: false,
+            target: Target::Kept,
             token: token.clone(),
             row,
             detail,
@@ -2336,12 +2656,89 @@ fn start_one(win: &Win, job: Job) {
         id
     };
     let w = Rc::downgrade(win);
-    button.connect_clicked(move |_| {
+    button.button.connect_clicked(move |_| {
         if let Some(win) = upgrade(&w) {
             transfer_button(&win, id);
         }
     });
+    let Some(sink) = sink else {
+        // Every caller checks first, so this is not reached; a file never vanishes unseen.
+        finish(win, id, Err(upload::TargetError::NoContainer.into()));
+        return;
+    };
 
+    // One upload at a time: wait for the slot (a cancel ends the wait at once), then look
+    // at the target again, then upload.
+    let w = Rc::downgrade(win);
+    let waiting = token.clone();
+    spawn(
+        async move {
+            tokio::select! {
+                biased;
+                _ = waiting.cancelled() => None,
+                slot = UPLOAD_SLOT.acquire() => slot.ok(),
+            }
+        },
+        move |slot: Option<SemaphorePermit<'static>>| {
+            let Some(win) = upgrade(&w) else { return };
+            let Some(slot) = slot.filter(|_| !token.is_cancelled()) else {
+                return finish(&win, id, Err(UploadError::Cancelled));
+            };
+            if let Err(e) = start_queued(&win, id) {
+                return finish(&win, id, Err(e.into()));
+            }
+            run_upload(&win, id, slot, sink, upload_job, token);
+        },
+    );
+    update_busy(win);
+    render(win);
+}
+
+/// An upload's turn came: its container may have been changed or deleted while it waited.
+fn start_queued(win: &Win, id: u64) -> Result<(), upload::TargetError> {
+    let mut st = win.st.borrow_mut();
+    let Some(i) = st.transfers.iter().position(|t| t.id == id) else {
+        return Ok(());
+    };
+    let checked = {
+        let t = &st.transfers[i];
+        let listed = st.containers_loaded && st.account.as_deref() == Some(t.account.as_str());
+        upload::check_target(
+            &t.account,
+            &t.container,
+            st.cfg.storage_account.as_deref(),
+            st.cfg.upload_container.as_deref(),
+            listed.then_some(st.containers.as_slice()),
+        )
+    };
+    checked?;
+    let t = &mut st.transfers[i];
+    t.started = true;
+    t.detail.set_text(&format!(
+        "{} of {} · {}",
+        glib::format_size(0),
+        glib::format_size(t.job.size),
+        t.job.tier.as_str()
+    ));
+    Ok(())
+}
+
+/// Uploads in the background while holding the slot; progress goes to the row.
+fn run_upload(
+    win: &Win,
+    id: u64,
+    slot: SemaphorePermit<'static>,
+    sink: blobdrop_core::storage::AzureSink,
+    job: UploadJob,
+    token: CancellationToken,
+) {
+    let (size, tier) = {
+        let st = win.st.borrow();
+        let Some(t) = st.transfers.iter().find(|t| t.id == id) else {
+            return;
+        };
+        (t.job.size, t.job.tier)
+    };
     let (tx, rx) = async_channel::bounded::<u64>(64);
     let w = Rc::downgrade(win);
     glib::spawn_future_local(async move {
@@ -2371,8 +2768,8 @@ fn start_one(win: &Win, job: Job) {
                     glib::format_size(size),
                     tier.as_str()
                 ));
-                t.button.set_label("Finishing…");
-                t.button.set_sensitive(false);
+                t.button.set(FINISHING);
+                t.button.button.set_sensitive(false);
             } else {
                 t.detail.set_text(&format!(
                     "{} of {} · {}",
@@ -2386,13 +2783,8 @@ fn start_one(win: &Win, job: Job) {
     let w = Rc::downgrade(win);
     spawn(
         async move {
-            // Waiting for the slot ends at once when the upload is cancelled.
-            let _slot = tokio::select! {
-                biased;
-                _ = token.cancelled() => return Err(UploadError::Cancelled),
-                slot = UPLOAD_SLOT.acquire() => slot,
-            };
-            upload::upload_file(sink, upload_job, token, move |d| {
+            let _slot = slot;
+            upload::upload_file(Arc::new(sink), job, token, move |d| {
                 let _ = tx.try_send(d);
             })
             .await
@@ -2403,24 +2795,19 @@ fn start_one(win: &Win, job: Job) {
             }
         },
     );
-    update_busy(win);
-    render(win);
 }
 
-/// Counts one finished file in its batch. When it was the batch's last, copies the batch's
-/// links (only while signed in) and, if nothing failed and no upload is left, goes back to
-/// the files so the new ones show.
-fn settle(win: &Win, batch: u64, link: Option<String>, failed: bool) {
+/// Counts one finished file in its batch. When it was the batch's last: copies the batch's
+/// links (only while signed in), leaves Uploading once nothing runs (for the failed uploads
+/// when there are some: Uploading does not show those), and says what was copied and what
+/// failed in one toast.
+fn settle(win: &Win, batch: u64, done: Option<u64>, failed: bool) {
     let ended = {
         let mut st = win.st.borrow_mut();
         let Some(b) = st.batches.get_mut(&batch) else {
             return;
         };
-        if let Some(l) = link
-            && b.copy
-        {
-            b.links.push(l);
-        }
+        b.done.extend(done);
         if failed {
             b.failed += 1;
         }
@@ -2431,16 +2818,40 @@ fn settle(win: &Win, batch: u64, link: Option<String>, failed: bool) {
         st.batches.remove(&batch)
     };
     let Some(b) = ended else { return };
-    let signed_in = win.st.borrow().auth.is_some();
-    if signed_in && !b.links.is_empty() {
-        let links = b.links;
+    if win.st.borrow().auth.is_none() {
+        return;
+    }
+    let links: Vec<String> = if b.copy {
+        let st = win.st.borrow();
+        b.done
+            .iter()
+            .filter_map(|id| st.transfers.iter().find(|t| t.id == *id))
+            // Not the links into a container deleted meanwhile.
+            .filter(|t| t.target == Target::Kept)
+            .map(|t| t.link.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !links.is_empty() {
         win.ui.win.clipboard().set_text(&links.join("\n"));
-        let t = adw::Toast::new(if links.len() == 1 {
-            "Link copied"
-        } else {
-            "Links copied, one per line"
-        });
-        if links.len() == 1 {
+    }
+    if win.st.borrow().view == View::Uploading && running(win) == 0 {
+        set_view(
+            win,
+            if b.failed > 0 {
+                View::Failed
+            } else {
+                View::Files
+            },
+        );
+    }
+    let Some((text, button)) = status::batch_toast(links.len(), b.failed) else {
+        return;
+    };
+    let t = adw::Toast::new(&glib::markup_escape_text(&text));
+    match button {
+        ToastButton::Open => {
             t.set_button_label(Some("Open"));
             let w = Rc::downgrade(win);
             let link = links[0].clone();
@@ -2450,12 +2861,13 @@ fn settle(win: &Win, batch: u64, link: Option<String>, failed: bool) {
                 }
             });
         }
-        show_toast(win, t);
+        ToastButton::Show => {
+            t.set_button_label(Some("Show"));
+            t.set_action_name(Some("win.show-failed"));
+        }
+        ToastButton::None => {}
     }
-    let back = b.failed == 0 && win.st.borrow().view == View::Uploading && running(win) == 0;
-    if back {
-        show_files(win);
-    }
+    show_toast(win, t);
 }
 
 fn finish(win: &Win, id: u64, result: Result<u64, UploadError>) {
@@ -2467,6 +2879,7 @@ fn finish(win: &Win, id: u64, result: Result<u64, UploadError>) {
         };
         let t = &st.transfers[i];
         let same_target = st.auth.is_some()
+            && t.target == Target::Kept
             && st.cfg.storage_account.as_deref() == Some(t.account.as_str())
             && st.cfg.upload_container.as_deref() == Some(t.container.as_str());
         if matches!(result, Err(UploadError::Exists))
@@ -2490,12 +2903,12 @@ fn finish(win: &Win, id: u64, result: Result<u64, UploadError>) {
         return;
     }
 
-    let (batch, link, failed) = {
+    let (batch, done, failed) = {
         let mut st = win.st.borrow_mut();
         let Some(t) = st.transfers.iter_mut().find(|t| t.id == id) else {
             return;
         };
-        t.button.set_sensitive(true);
+        t.button.button.set_sensitive(true);
         match &result {
             Ok(_) => {
                 t.status = Status::Done;
@@ -2505,29 +2918,36 @@ fn finish(win: &Win, id: u64, result: Result<u64, UploadError>) {
                     glib::format_size(t.job.size),
                     t.job.tier.as_str()
                 ));
-                t.button.set_label("Copy Link");
+                t.button.set(COPY_LINK);
+                if t.target == Target::Deleted {
+                    t.show_deleted();
+                }
             }
             Err(UploadError::Cancelled) => {
                 t.status = Status::Cancelled;
                 t.detail.set_text("Cancelled");
                 t.detail.set_tooltip_text(None);
-                t.button.set_label("Retry");
+                t.button.set(RETRY);
+                if t.target == Target::Deleted {
+                    t.detail
+                        .set_text(&format!("Cancelled: container {} was deleted", t.container));
+                }
             }
             Err(e) => {
                 t.status = Status::Failed;
                 let text = format!("Failed: {e}");
                 t.detail.set_text(auth::first_line(&text));
                 t.detail.set_tooltip_text(Some(&text));
-                t.button.set_label("Retry");
+                t.button.set(RETRY);
             }
         }
         (
             t.job.batch,
-            result.is_ok().then(|| t.link.clone()),
+            result.is_ok().then_some(t.id),
             t.status == Status::Failed,
         )
     };
-    settle(win, batch, link, failed);
+    settle(win, batch, done, failed);
     if let Err(e) = &result {
         let text = e.to_string();
         if session_gone(&text) {
@@ -2569,6 +2989,10 @@ fn transfer_button(win: &Win, id: u64) {
             toast(win, "Link copied");
         }
         Status::Failed | Status::Cancelled => {
+            // Nowhere to go now: the row stays, to retry later.
+            if refuse_upload(win) {
+                return;
+            }
             // A retry is a batch of its own, copying its link as Preferences say now.
             let retry = {
                 let mut st = win.st.borrow_mut();
@@ -2585,6 +3009,33 @@ fn transfer_button(win: &Win, id: u64) {
                 win.ui.transfers.remove(&row);
                 start_one(win, job);
             }
+        }
+    }
+}
+
+/// Records on the transfers to `container` that it is being deleted, was deleted, or stays
+/// after all. Deleting it first cancels its running and queued uploads.
+fn mark_transfers(win: &Win, account: &str, container: &str, target: Target) {
+    let mut st = win.st.borrow_mut();
+    for t in st.transfers.iter_mut() {
+        if t.container != container || !t.account.eq_ignore_ascii_case(account) {
+            continue;
+        }
+        // Only transfers that were there when it was deleted, not a later container's.
+        if target != Target::Deleting && t.target != Target::Deleting {
+            continue;
+        }
+        if target == Target::Deleting && t.target == Target::Deleted {
+            continue;
+        }
+        t.target = target;
+        match (target, t.status) {
+            (Target::Deleting, Status::Running) => t.token.cancel(),
+            (Target::Deleted, Status::Done) => t.show_deleted(),
+            (Target::Deleted, Status::Cancelled) => t
+                .detail
+                .set_text(&format!("Cancelled: container {} was deleted", t.container)),
+            _ => {}
         }
     }
 }
@@ -2622,16 +3073,20 @@ fn confirm_delete_container(
     name: String,
     files: Option<usize>,
 ) {
-    let body = match files {
-        Some(0) => format!("This deletes {name}. It has no files."),
-        Some(1) => format!("This deletes {name} and its 1 file. Every link to it stops working."),
-        Some(n) => {
-            format!("This deletes {name} and its {n} files. Every link to them stops working.")
-        }
-        None => {
-            format!("This deletes {name} and every file in it. Every link to them stops working.")
-        }
+    // The account's name is the last part of its ID.
+    let account = id.rsplit('/').next().unwrap_or_default().to_string();
+    let (running, queued) = {
+        let st = win.st.borrow();
+        let to_it = |started| {
+            st.transfers
+                .iter()
+                .filter(|t| t.status == Status::Running && t.started == started)
+                .filter(|t| t.container == name && t.account.eq_ignore_ascii_case(&account))
+                .count()
+        };
+        (to_it(true), to_it(false))
     };
+    let body = status::delete_container_text(&name, files, running, queued);
     let d = adw::AlertDialog::new(Some(&format!("Delete {name}?")), Some(&body));
     let entry = adw::EntryRow::builder()
         .title("Type the container name to confirm")
@@ -2659,7 +3114,9 @@ fn confirm_delete_container(
     d.connect_response(Some("delete"), move |_, _| {
         let Some(win) = upgrade(&w) else { return };
         let (arm, id2, n2) = (arm.clone(), id.clone(), name.clone());
-        let (id, name) = (id.clone(), name.clone());
+        let (id, name, account) = (id.clone(), name.clone(), account.clone());
+        // Uploads to it stop first, and no link into it is copied from now on.
+        mark_transfers(&win, &account, &name, Target::Deleting);
         busy(&win, true);
         let w = Rc::downgrade(&win);
         spawn(
@@ -2668,8 +3125,11 @@ fn confirm_delete_container(
                 let Some(win) = upgrade(&w) else { return };
                 busy(&win, false);
                 if let Err(e) = r {
-                    return toast(&win, &e.to_string());
+                    mark_transfers(&win, &account, &name, Target::Kept);
+                    return toast_error(&win, "Container not deleted", &e.to_string());
                 }
+                eprintln!("blobdrop: deleted container {name} on {account}");
+                mark_transfers(&win, &account, &name, Target::Deleted);
                 let same = account_id(&win.st.borrow().cfg).as_deref() == Some(id.as_str());
                 if same {
                     let (was_upload, was_shown) = {
@@ -2678,6 +3138,8 @@ fn confirm_delete_container(
                         if was_upload {
                             st.cfg.upload_container = None;
                         }
+                        // Gone from the list at once, also for queued uploads' checks.
+                        st.containers.retain(|c| c.name != name);
                         let was_shown = st.current.as_deref() == Some(name.as_str());
                         if was_shown {
                             st.current = None;
@@ -2688,12 +3150,13 @@ fn confirm_delete_container(
                     if was_upload {
                         save_cfg(&win);
                     }
+                    render_containers(&win);
                     if was_shown {
                         set_files(&win, Vec::new());
                     }
                     load(&win);
                 }
-                toast(&win, &format!("Deleted {name}"));
+                toast(&win, "Container deleted");
             },
         );
     });

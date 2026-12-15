@@ -6,5 +6,6 @@ pub mod blocks;
 pub mod config;
 pub mod model;
 pub mod naming;
+pub mod status;
 pub mod storage;
 pub mod upload;

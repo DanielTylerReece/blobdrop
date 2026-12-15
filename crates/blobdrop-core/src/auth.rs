@@ -193,6 +193,17 @@ pub fn first_line(text: &str) -> &str {
         .unwrap_or("")
 }
 
+/// `text` without blank edges and without Entra's support lines (Trace ID, Correlation ID,
+/// Timestamp), for showing to people.
+pub fn without_support_lines(text: &str) -> String {
+    text.lines()
+        .filter(|l| !SUPPORT_LINES.iter().any(|p| l.trim_start().starts_with(p)))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
 /// The whole AADSTS code in `description` ("AADSTS65004"), so 900023 never reads as 90002.
 fn aadsts_code(description: &str) -> Option<&str> {
     const PREFIX: &str = "AADSTS";
@@ -290,9 +301,10 @@ pub struct BadIds {
 impl std::fmt::Display for BadIds {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match (self.tenant, self.client) {
-            (true, true) => "The tenant ID and client ID are not valid",
-            (true, false) => "The tenant ID is not valid: use a GUID or a domain name",
-            (false, true) => "The client ID is not valid: it must be a GUID",
+            // Short: these show in a toast, also in a 360 px window.
+            (true, true) => "Check the tenant and client IDs",
+            (true, false) => "Tenant ID: use a GUID or domain",
+            (false, true) => "Client ID must be a GUID",
             (false, false) => "The tenant ID and client ID are valid",
         })
     }
@@ -1268,6 +1280,18 @@ mod tests {
     }
 
     #[test]
+    fn support_lines_are_left_out_of_shown_errors() {
+        assert_eq!(
+            without_support_lines(
+                "\nAADSTS65004: User declined.\r\nTrace ID: 1\r\nCorrelation ID: 2\r\nTimestamp: now\n"
+            ),
+            "AADSTS65004: User declined."
+        );
+        assert_eq!(without_support_lines("one\n\ntwo"), "one\n\ntwo");
+        assert_eq!(without_support_lines(" Trace ID: 1 "), "");
+    }
+
+    #[test]
     fn bad_ids_name_the_field() {
         let guid = "3f2b8c1b-5a7d-4e09-9b61-0c4d2a8e7f11";
         assert_eq!(check_ids("contoso.onmicrosoft.com", guid), Ok(()));
@@ -1279,7 +1303,7 @@ mod tests {
                 client: false
             }
         );
-        assert!(tenant.to_string().starts_with("The tenant ID is not valid"));
+        assert_eq!(tenant.to_string(), "Tenant ID: use a GUID or domain");
         let client = check_ids(guid, "abc").unwrap_err();
         assert_eq!(
             client,
@@ -1288,13 +1312,10 @@ mod tests {
                 client: true
             }
         );
-        assert!(client.to_string().starts_with("The client ID is not valid"));
+        assert_eq!(client.to_string(), "Client ID must be a GUID");
         let both = check_ids("abc", "abc").unwrap_err();
         assert!(both.tenant && both.client);
-        assert_eq!(
-            both.to_string(),
-            "The tenant ID and client ID are not valid"
-        );
+        assert_eq!(both.to_string(), "Check the tenant and client IDs");
     }
 
     #[tokio::test]

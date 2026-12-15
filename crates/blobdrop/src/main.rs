@@ -1,4 +1,5 @@
 mod dialogs;
+mod fit_height;
 mod prefs;
 mod window;
 
@@ -104,8 +105,10 @@ pub fn config_errors() -> async_channel::Receiver<String> {
 }
 
 /// Adwaita gives horizontal progress bars a 150 px minimum width, which alone keeps an
-/// upload row from fitting a narrow window.
-const TRANSFER_CSS: &str = "progressbar.transfer > trough { min-width: 48px; }";
+/// upload row from fitting a narrow window. The file grid's spacing is inside it.
+const CSS: &str = "\
+progressbar.transfer > trough { min-width: 48px; }
+gridview.files { padding: 12px; }";
 
 /// Shortcuts. Actions that need a signed-in session are disabled while signed out, so
 /// their shortcuts do nothing then.
@@ -126,7 +129,7 @@ fn startup(app: &adw::Application) {
         app.set_accels_for_action(action, &[accel]);
     }
     let css = gtk::CssProvider::new();
-    css.load_from_string(TRANSFER_CSS);
+    css.load_from_string(CSS);
     if let Some(display) = gtk::gdk::Display::default() {
         gtk::style_context_add_provider_for_display(
             &display,

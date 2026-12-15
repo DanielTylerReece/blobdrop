@@ -1,6 +1,7 @@
 //! Block upload engine: reads a file in blocks, keeps at most `parallel` blocks in flight,
 //! then commits the block list. Talks to storage only through [`BlockSink`].
 
+use crate::arm::Container;
 use crate::blocks::{self, TooLarge};
 use crate::model::Tier;
 use bytes::Bytes;
@@ -53,8 +54,46 @@ pub enum UploadError {
     TooLarge(#[from] TooLarge),
     #[error("{0}")]
     Service(#[from] SinkError),
+    /// A queued upload whose target went away before its turn came.
+    #[error(transparent)]
+    Target(#[from] TargetError),
     #[error("Cancelled")]
     Cancelled,
+}
+
+/// Why a queued upload can't go to the container it was queued for.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum TargetError {
+    #[error("No upload container is chosen")]
+    NoContainer,
+    #[error("The storage account was changed")]
+    AccountChanged,
+    #[error("{0} no longer exists")]
+    Gone(String),
+    #[error("{0} is no longer the upload container")]
+    NotUploadContainer(String),
+}
+
+/// Checks a queued upload's target when its turn comes: uploads wait in line, and
+/// meanwhile the upload container can be changed or deleted. `containers` is the account's
+/// container list, or None when it is not loaded (then it is not checked).
+pub fn check_target(
+    account: &str,
+    container: &str,
+    now_account: Option<&str>,
+    now_upload: Option<&str>,
+    containers: Option<&[Container]>,
+) -> Result<(), TargetError> {
+    if now_account != Some(account) {
+        return Err(TargetError::AccountChanged);
+    }
+    if containers.is_some_and(|cs| !cs.iter().any(|c| c.name == container)) {
+        return Err(TargetError::Gone(container.to_string()));
+    }
+    if now_upload != Some(container) {
+        return Err(TargetError::NotUploadContainer(container.to_string()));
+    }
+    Ok(())
 }
 
 pub struct UploadJob {
@@ -152,9 +191,52 @@ async fn next_done(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arm::PublicAccess;
     use crate::blocks::MIB;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn queued_uploads_check_their_target() {
+        let list = |names: &[&str]| -> Vec<Container> {
+            names
+                .iter()
+                .map(|n| Container {
+                    name: n.to_string(),
+                    public_access: PublicAccess::Blob,
+                })
+                .collect()
+        };
+        let both = list(&["files", "docs"]);
+        let check = |acct, up, cs| check_target("exampleacct", "files", acct, up, cs);
+        assert_eq!(
+            check(Some("exampleacct"), Some("files"), Some(&both[..])),
+            Ok(())
+        );
+        // The list is not loaded yet: only the settings are checked.
+        assert_eq!(check(Some("exampleacct"), Some("files"), None), Ok(()));
+        assert_eq!(
+            check(Some("otheracct"), Some("files"), Some(&both[..])),
+            Err(TargetError::AccountChanged)
+        );
+        assert_eq!(
+            check(None, Some("files"), Some(&both[..])),
+            Err(TargetError::AccountChanged)
+        );
+        assert_eq!(
+            check(Some("exampleacct"), Some("docs"), Some(&both[..])),
+            Err(TargetError::NotUploadContainer("files".into()))
+        );
+        // Deleted wins over "not the upload container": it says what happened.
+        assert_eq!(
+            check(Some("exampleacct"), None, Some(&list(&["docs"])[..])),
+            Err(TargetError::Gone("files".into()))
+        );
+        assert_eq!(
+            UploadError::from(TargetError::Gone("files".into())).to_string(),
+            "files no longer exists"
+        );
+    }
 
     #[derive(Default)]
     struct FakeSink {
