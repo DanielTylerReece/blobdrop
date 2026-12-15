@@ -160,7 +160,29 @@ fn dim(text: &str) -> gtk::Label {
 }
 
 pub fn toast(win: &Win, text: &str) {
+    eprintln!("blobdrop: {text}");
     win.ui.toasts.add_toast(adw::Toast::new(text));
+}
+
+thread_local! {
+    /// Keeps each window's state alive exactly as long as the window exists.
+    static OPEN: RefCell<Vec<Win>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Opens a URL in the default browser: the GTK launcher, then GIO, then the clipboard.
+pub fn open_uri(win: &Win, url: &str) {
+    let w = Rc::downgrade(win);
+    let u = url.to_string();
+    gtk::UriLauncher::new(url).launch(Some(&win.ui.win), gio::Cancellable::NONE, move |r| {
+        let Err(e) = r else { return };
+        eprintln!("blobdrop: UriLauncher failed: {e}");
+        if let Err(e) = gio::AppInfo::launch_default_for_uri(&u, gio::AppLaunchContext::NONE)
+            && let Some(win) = upgrade(&w)
+        {
+            win.ui.win.clipboard().set_text(&u);
+            toast(&win, &format!("Couldn't open a browser ({e}). The link is on the clipboard: paste it into one."));
+        }
+    });
 }
 
 pub fn save_cfg(win: &Win) {
@@ -192,6 +214,13 @@ pub fn open(app: &adw::Application) {
             batch_copy: false,
             quitting: false,
         }),
+    });
+    OPEN.with(|o| o.borrow_mut().push(win.clone()));
+    let w = Rc::downgrade(&win);
+    win.ui.win.connect_destroy(move |_| {
+        if let Some(win) = upgrade(&w) {
+            OPEN.with(|o| o.borrow_mut().retain(|x| !Rc::ptr_eq(x, &win)));
+        }
     });
     connect(&win);
     win.ui.win.present();
@@ -728,7 +757,7 @@ fn sign_in(win: &Win) {
                     return toast(&win, &e.to_string());
                 }
             };
-            gtk::UriLauncher::new(&url).launch(Some(&win.ui.win), gio::Cancellable::NONE, |_| {});
+            open_uri(&win, &url);
             let w = Rc::downgrade(&win);
             spawn(
                 async move {
@@ -1482,11 +1511,7 @@ fn finish(win: &Win, id: u64, result: Result<u64, UploadError>) {
             let link = links[0].clone();
             t.connect_button_clicked(move |_| {
                 if let Some(win) = upgrade(&w) {
-                    gtk::UriLauncher::new(&link).launch(
-                        Some(&win.ui.win),
-                        gio::Cancellable::NONE,
-                        |_| {},
-                    );
+                    open_uri(&win, &link);
                 }
             });
         }
