@@ -1,0 +1,49 @@
+# Maintainer: Tyler Reece <261867060+DanielTylerReece@users.noreply.github.com>
+#
+# Builds from the source tarball attached to the GitHub release. The copy of
+# this file attached to the release carries the tarball's checksum; this
+# copy in the repository has SKIP.
+#
+# Set BLOBDROP_CLIENT_ID in the environment to build in the client ID for
+# "Sign In with Microsoft". Without it, Blobdrop offers only sign-in with
+# your own app registration.
+pkgname=blobdrop
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Upload files to Azure Blob Storage and share a public link'
+arch=('x86_64')
+url='https://github.com/DanielTylerReece/blobdrop'
+license=('AGPL-3.0-or-later')
+depends=('gtk4' 'libadwaita' 'glib2' 'cairo' 'pango' 'gdk-pixbuf2' 'graphene'
+         'gcc-libs' 'glibc' 'ca-certificates')
+makedepends=('cargo')
+options=('!lto')
+source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo build --frozen --release -p blobdrop
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo test --frozen --release -p blobdrop-core
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  local app=io.github.danieltylerreece.Blobdrop
+  install -Dm755 target/release/blobdrop "$pkgdir/usr/bin/blobdrop"
+  install -Dm644 "data/$app.desktop" "$pkgdir/usr/share/applications/$app.desktop"
+  install -Dm644 "data/icons/$app.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/$app.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Blobdrop
+Comment=Upload files to Azure Blob Storage and share a public link
+Exec=blobdrop
+Icon=io.github.danieltylerreece.Blobdrop
+Terminal=false
+Type=Application
+Categories=Network;FileTransfer;GTK;
+Keywords=Azure;Blob;Storage;Upload;Share;Link;
+StartupNotify=true
