@@ -1208,8 +1208,8 @@ mod tests {
     #[test]
     fn client_ids_are_guids() {
         for ok in [
-            "90c38d7b-2782-4380-a7b3-26f99eaa34a1",
-            "90C38D7B-2782-4380-A7B3-26F99EAA34A1",
+            "3f2b8c1b-5a7d-4e09-9b61-0c4d2a8e7f11",
+            "3F2B8C1B-5a7d-4e09-9B61-0C4D2A8E7F11",
             "00000000-0000-0000-0000-000000000000",
         ] {
             assert!(is_guid(ok), "{ok}");
@@ -1217,14 +1217,14 @@ mod tests {
         for bad in [
             "",
             "abc",
-            "90c38d7b-2782-4380-a7b3-26f99eaa34a",
-            "90c38d7b-2782-4380-a7b3-26f99eaa34a12",
-            "90c38d7b27824380a7b326f99eaa34a1",
-            "{90c38d7b-2782-4380-a7b3-26f99eaa34a1}",
-            "90c38d7g-2782-4380-a7b3-26f99eaa34a1",
-            "90c38d7b-2782-4380-a7b3-26f99eaa34a1-",
-            " 90c38d7b-2782-4380-a7b3-26f99eaa34a1",
-            "90c38d7b_2782-4380-a7b3-26f99eaa34a1",
+            "3f2b8c1b-5a7d-4e09-9b61-0c4d2a8e7f1",
+            "3f2b8c1b-5a7d-4e09-9b61-0c4d2a8e7f112",
+            "3f2b8c1b5a7d4e099b610c4d2a8e7f11",
+            "{3f2b8c1b-5a7d-4e09-9b61-0c4d2a8e7f11}",
+            "3f2b8c1g-5a7d-4e09-9b61-0c4d2a8e7f11",
+            "3f2b8c1b-5a7d-4e09-9b61-0c4d2a8e7f11-",
+            " 3f2b8c1b-5a7d-4e09-9b61-0c4d2a8e7f11",
+            "3f2b8c1b_5a7d-4e09-9b61-0c4d2a8e7f11",
         ] {
             assert!(!is_guid(bad), "{bad}");
         }
@@ -1233,7 +1233,7 @@ mod tests {
     #[test]
     fn tenants_are_guids_domains_or_the_shared_names() {
         for ok in [
-            "90c38d7b-2782-4380-a7b3-26f99eaa34a1",
+            "3f2b8c1b-5a7d-4e09-9b61-0c4d2a8e7f11",
             "contoso.onmicrosoft.com",
             "Contoso.OnMicrosoft.com",
             "example.org",
@@ -1259,7 +1259,7 @@ mod tests {
             "con toso.com",
             "1.2.3.4",
             "consumers",
-            "90c38d7b-2782-4380-a7b3-26f99eaa34a",
+            "3f2b8c1b-5a7d-4e09-9b61-0c4d2a8e7f1",
             &format!("{}.com", "a".repeat(64)),
             &format!("{}com", "a.".repeat(127)),
         ] {
@@ -1269,7 +1269,7 @@ mod tests {
 
     #[test]
     fn bad_ids_name_the_field() {
-        let guid = "90c38d7b-2782-4380-a7b3-26f99eaa34a1";
+        let guid = "3f2b8c1b-5a7d-4e09-9b61-0c4d2a8e7f11";
         assert_eq!(check_ids("contoso.onmicrosoft.com", guid), Ok(()));
         let tenant = check_ids("contoso", guid).unwrap_err();
         assert_eq!(
