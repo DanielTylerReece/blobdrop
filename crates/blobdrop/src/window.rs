@@ -1235,6 +1235,8 @@ fn connect(win: &Win) {
     });
     win.ui.win.add_action(&set_tier);
     action(win, "show-failed", None, |w, _| {
+        // A toast inside Preferences offers it too: the dialog would cover the view.
+        prefs::close_all();
         w.ui.split.set_show_content(true);
         set_view(w, View::Failed);
     });
@@ -1423,10 +1425,17 @@ fn connect(win: &Win) {
     let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
     let w = Rc::downgrade(win);
     drop.connect_drop(move |_, value, _, _| {
-        let (Some(win), Ok(list)) = (upgrade(&w), value.get::<gdk::FileList>()) else {
+        let (Some(win), Ok(list)) = (upgrade(&w), value.get::<Option<gdk::FileList>>()) else {
             return false;
         };
-        let paths: Vec<PathBuf> = list.files().iter().filter_map(|f| f.path()).collect();
+        let files = list.map(|l| l.files()).unwrap_or_default();
+        let paths: Vec<PathBuf> = files.iter().filter_map(|f| f.path()).collect();
+        // The desktop leaves unreadable files out of the drop; without any left, GTK hands
+        // over no list at all.
+        if paths.is_empty() {
+            toast(&win, "Couldn't read the dropped files");
+            return true;
+        }
         offer_upload(&win, paths)
     });
     win.ui.win.add_controller(drop);
@@ -2035,12 +2044,13 @@ fn set_view(win: &Win, view: View) {
     render(win);
 }
 
-/// Shows another container's files.
+/// Shows another container's files. The view stays: rebuilding the list selects a row
+/// too (say, after the shown container is deleted from the Failed view); a click also
+/// activates the row, which is what returns to the files.
 fn show_container(win: &Win, name: String) {
     {
         let mut st = win.st.borrow_mut();
         st.current = Some(name);
-        st.view = View::Files;
         st.selected = None;
     }
     sync_sidebar(win);
@@ -2845,6 +2855,19 @@ fn settle(win: &Win, batch: u64, done: Option<u64>, failed: bool) {
                 View::Files
             },
         );
+        // Back to the files, and to where the new ones are.
+        let target = {
+            let st = win.st.borrow();
+            st.cfg
+                .upload_container
+                .clone()
+                .filter(|_| b.failed == 0 && !b.done.is_empty())
+                .filter(|c| st.current.as_ref() != Some(c))
+                .filter(|c| st.containers.iter().any(|x| &x.name == c))
+        };
+        if let Some(c) = target {
+            show_container(win, c);
+        }
     }
     let Some((text, button)) = status::batch_toast(links.len(), b.failed) else {
         return;
@@ -2937,7 +2960,8 @@ fn finish(win: &Win, id: u64, result: Result<u64, UploadError>) {
                 t.status = Status::Failed;
                 let text = format!("Failed: {e}");
                 t.detail.set_text(auth::first_line(&text));
-                t.detail.set_tooltip_text(Some(&text));
+                t.detail
+                    .set_tooltip_text(Some(&auth::without_support_lines(&text)));
                 t.button.set(RETRY);
             }
         }

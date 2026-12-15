@@ -18,12 +18,34 @@ fn tier_index(t: Tier) -> u32 {
 }
 
 fn tier_row(title: &str, subtitle: &str, model: &gtk::StringList, tier: Tier) -> adw::ComboRow {
-    adw::ComboRow::builder()
+    let row = adw::ComboRow::builder()
         .title(glib::markup_escape_text(title))
         .subtitle(glib::markup_escape_text(subtitle))
         .model(model)
         .selected(tier_index(tier))
-        .build()
+        .build();
+    // File names wrap without a hyphen that is not in them.
+    if let Some(l) = title_label(row.upcast_ref()) {
+        window::no_hyphens(&l);
+    }
+    row
+}
+
+/// The title label inside a libadwaita row (style class `title`).
+fn title_label(w: &gtk::Widget) -> Option<gtk::Label> {
+    if let Some(l) = w.downcast_ref::<gtk::Label>()
+        && l.has_css_class("title")
+    {
+        return Some(l.clone());
+    }
+    let mut child = w.first_child();
+    while let Some(c) = child {
+        if let Some(l) = title_label(&c) {
+            return Some(l);
+        }
+        child = c.next_sibling();
+    }
+    None
 }
 
 /// Keeps the All Files row in step with the files' own rows. While they differ it shows

@@ -182,7 +182,14 @@ pub const TENANT_NOT_FOUND: &str = "That tenant was not found. Check the tenant 
 pub const REDIRECT_MISMATCH: &str = "The app registration needs the redirect URI http://localhost (Mobile and desktop applications).";
 
 /// Lines of an Entra error description that are only for Microsoft support.
-const SUPPORT_LINES: [&str; 3] = ["Trace ID:", "Correlation ID:", "Timestamp:"];
+const SUPPORT_LINES: [&str; 5] = [
+    "Trace ID:",
+    "Correlation ID:",
+    "Timestamp:",
+    // Azure Storage's error text.
+    "RequestId:",
+    "Time:2",
+];
 
 /// The first line of `text` that says something: blank lines and Entra's support lines
 /// (Trace ID, Correlation ID, Timestamp) are skipped. Empty when there is none.
@@ -1289,6 +1296,12 @@ mod tests {
         );
         assert_eq!(without_support_lines("one\n\ntwo"), "one\n\ntwo");
         assert_eq!(without_support_lines(" Trace ID: 1 "), "");
+        assert_eq!(
+            without_support_lines(
+                "ContainerNotFound: The specified container does not exist.\nRequestId:0f1e\nTime:2026-12-15T10:00:00.0000000Z"
+            ),
+            "ContainerNotFound: The specified container does not exist."
+        );
     }
 
     #[test]
